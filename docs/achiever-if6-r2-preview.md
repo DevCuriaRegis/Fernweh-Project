@@ -1,12 +1,12 @@
 # Fernweh Achiever integration — IF6-R2 engineering preview
 
-**Status: documentation preview only.** The tested private AddOn and server patch are not attached here yet. This is not a downloadable release, and the stable website release is unchanged.
+**Status: partial server-patch preview.** [Download the two individually published GPL-covered server patches](../engineering/achiever-if6-r2/README.md). The complete experimental integration kit and client delta remain private pending further clearance. This is not a complete downloadable release or a production-approved installer.
 
 ## Compatibility and upstream credit
 
 - Target: CMaNGOS-TBC, client 2.4.3 (build 8606), with the matching achievement module and Fernweh transport corrections. [CMaNGOS-TBC upstream](https://github.com/cmangos/mangos-tbc).
 - Client AddOn: [celguar/Achiever](https://github.com/celguar/Achiever), branch `tbc`, baseline commit `e59ed06c2542786279ef65fa5dea9f05f0a5fe82` (as recorded in the private engineering handoff). Original author: TsAah. Baseline TOC version 0.2; internal version 0.0.2.0.
-- Server side: earlier project research identified [flekz-games/cmangos-achievements](https://github.com/flekz-games/cmangos-achievements) as the candidate upstream. The exact installed module origin, revision and license still need to be matched to the source manifest before release. This reference is not a verified build dependency pin.
+- Server side: earlier project research identified [flekz-games/cmangos-achievements](https://github.com/flekz-games/cmangos-achievements) as the candidate upstream. The recovered installed module pin is `70efae53ed1766b6d29153cf3706c57b7d068fef`, GPLv3, with a separate GPL-2.0-or-later CMake notice. Dev Curia independently reproduced the installed achievement static library byte-for-byte. The core pin is `91bab52341719d77361a073c6e04b2dcee46f9f6`.
 - Fernweh's changes are downstream integration work, not authorship of either upstream project. Preserve the applicable license and attribution notices. The final package must exclude material that cannot be redistributed, including proprietary game assets and datasets.
 
 ## What changed
@@ -21,7 +21,7 @@
 
 The owner reported successful gameplay achievement updates, retained achievements after relogging, and accepted the R2 button placement on the isolated Forge realm. Broad peer-origin, interruption, long-duration and independent clean-install acceptance are not established here. The expanded race/class work is a separate project and is not part of this preview.
 
-## Intended package contents (not yet downloadable)
+## Intended complete package (not yet downloadable)
 
 | Item | Purpose |
 | --- | --- |
@@ -45,6 +45,6 @@ Rollback: close the client, restore its previous AddOn/configuration and saved s
 
 ## Release gate
 
-Publish the reviewed source and patch set with exact upstream revisions, licenses, checksums, installation/rollback instructions and an independent Foundry installation result. Until the artifacts are attached and validated, **do not treat this page as a release or apply guessed patches**.
+Publish the reviewed source and patch set with exact upstream revisions, licenses, checksums, installation/rollback instructions and an independent Foundry installation result. Until the complete package is cleared and independently validated, **do not treat this page or the individual patch extracts as a complete installer or apply guessed patches**.
 
 Curia Regis · Knowledge. Creation. Preservation.

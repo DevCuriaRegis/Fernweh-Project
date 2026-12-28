@@ -1,0 +1,1676 @@
+--- /dev/null
++++ b/modules/achievements/src/AchievementSync.inl
+@@ -0,0 +1,363 @@
++// Included in cmangos_module. Commands and PumpSync run on the world thread.
++// Never hold player pointers or iterators into mutable progress across updates.
++void AchievementsModule::IndexDefinitions()
++{
++    auto sortedKeys = [](const auto& source, auto& out)
++    {
++        out.clear();
++        out.reserve(source.size());
++        for (const auto& entry : source)
++            out.push_back(entry.first);
++        std::sort(out.begin(), out.end());
++    };
++    sortedKeys(m_achievementCategories, categoryIds);
++    sortedKeys(m_achievementCriterias, criterionIds);
++    sortedKeys(m_achievements, allIds);
++    if (categoryIds.empty() || criterionIds.empty() || allIds.empty())
++    {
++        validDefinitions = false;
++        sLog.outError("Achiever missing static definitions, synchronization disabled");
++    }
++    for (auto& ids : factionIds)
++        ids.clear();
++    for (uint32 id : allIds)
++    {
++        const auto& definition = m_achievements.at(id);
++        auto faction = definition.requiredFaction;
++        if (definition.refAchievement && !GetAchievementCriteriaByAchievement(definition.refAchievement))
++            sLog.outError("Achiever AC %u references missing or empty owner %u", id, definition.refAchievement);
++        for (int side = 0; side < 2; ++side)
++            if (faction == ACHIEVEMENT_FACTION_ANY || faction == side)
++                factionIds[side].push_back(id);
++    }
++}
++
++void AchievementsModule::FinishSync(uint32 id, const char* reason)
++{
++    auto it = jobs.find(id);
++    if (it == jobs.end())
++        return;
++    const auto& j = it->second;
++    if (GetConfig()->syncDiagnostics)
++    {
++        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - j.start);
++        sLog.outString("Achiever sync %s stage=%u id=%u deferred=%zu revision=%u locale=%u expectedStatic=%zu dynamicSeen=%zu "
++            "serialized=%zu queued=%zu rejected=%zu maxText=%zu wireBytes=%zu durationMs=%llu",
++            reason, unsigned(j.stage), j.record, j.deferred, j.revision, j.locale, j.expected, j.progress + j.completions,
++            j.serialized, j.queued, j.rejected, j.longest, j.bytes,
++            static_cast<unsigned long long>(ms.count()));
++    }
++    jobs.erase(it);
++}
++
++void AchievementsModule::StartSync(Player* player, uint32 version, uint32 token, Stage only)
++{
++    if (!player || !GetConfig()->enabled || !GetConfig()->sendAddon || !player->GetSession() ||
++        !validDefinitions || (token && GetConfig()->syncRevision > 134217727))
++        return;
++#ifdef ENABLE_PLAYERBOTS
++    if (!player->isRealPlayer())
++        return;
++#endif
++    auto socket = player->GetSession()->BackgroundSocket();
++    const uint32 id = player->GetObjectGuid().GetCounter();
++    auto it = m_playerMgrs.find(id);
++    if (!socket || socket->IsClosed() || player->GetSession()->GetPlayer() != player ||
++        it == m_playerMgrs.end() || it->second.GetPlayer() != player)
++        return;
++    auto& mgr = it->second;
++    auto now = Clock::now();
++    if (mgr.lastSyncSocket.lock() == socket)
++    {
++        // Legacy requests have no transfer ID. Never rewind one in flight.
++        if ((!token && (jobs.count(id) || mgr.lastSyncToken)) || (token && token == mgr.lastSyncToken) ||
++            now - mgr.lastSyncStart < std::chrono::seconds(3))
++            return;
++    }
++    FinishSync(id, "superseded");
++    mgr.lastSyncSocket = socket;
++    mgr.lastSyncStart = now;
++    mgr.lastSyncToken = token;
++
++    auto& j = jobs[id];
++    j.socket = socket;
++    j.token = token;
++    j.side = player->GetTeam() == HORDE ? 0 : 1;
++    j.locale = GetPlayerLocale(player->GetSession());
++    // Positive signed 31-bit cache key, including the effective DBC language.
++    j.revision = token ? 16u * GetConfig()->syncRevision + j.locale : GetCurrentVersion();
++    j.full = version != j.revision;
++    if (only != Begin)
++    {
++        j.stage = only;
++        j.stop = Stage(only + 1);
++    }
++    else
++    {
++        mgr.EnableAddon(version); // keep ACU and AE live throughout the transfer
++        if (!token)
++            j.stage = j.full ? Categories : Progress;
++    }
++    if (j.full)
++    {
++        if (only == Begin || only == Categories) j.expected += categoryIds.size();
++        if (only == Begin || only == Achievements) j.expected += factionIds[j.side].size();
++        if (only == Begin || only == Criteria) j.expected += criterionIds.size();
++    }
++}
++
++// The legacy grammar has no escaping. Preserve UTF-8 and all numeric fields.
++// Normalize only reserved separators and controls. Reject an unrepresentable
++// record before publishing a section marker, never emit a truncated prefix.
++static std::string SyncText(const std::string& raw, bool& bad)
++{
++    if (raw.empty())
++        return "_";
++    if (raw.size() > 16384 || !utf8::is_valid(raw.begin(), raw.end()))
++    {
++        bad = true;
++        return "_";
++    }
++    std::string out;
++    auto pos = raw.begin();
++    while (pos != raw.end())
++    {
++        auto first = pos;
++        auto cp = utf8::next(pos, raw.end());
++        if (cp < 32 || (cp >= 127 && cp <= 159) || cp == 0x2028 || cp == 0x2029)
++            out += ' ';
++        else if (cp == '#') out += "＃";
++        else if (cp == ';') out += "；";
++        else out.append(first, pos);
++    }
++    return out;
++}
++
++std::string AchievementsModule::SyncRow(Sync& j, bool& marker, bool& invalid)
++{
++    using std::to_string;
++    const auto& ids = factionIds[j.side];
++    const size_t n = j.cursor;
++    auto text = [&](const std::string& value) { return SyncText(value, invalid); };
++    auto section = [&](const char* name)
++    {
++        marker = true;
++        return std::string("ACHI#") + name + "#" + to_string(j.revision);
++    };
++    auto tail = [&](size_t count) { return ";" + to_string(n + 1) + ";" + to_string(count); };
++    j.record = 0;
++    switch (j.stage)
++    {
++        case Begin:
++            marker = true;
++            return "ACHI#BEGIN#" + to_string(j.token) + ";" + to_string(j.revision) + ";" +
++                to_string(j.full) + ";" + to_string(categoryIds.size()) + ";" +
++                to_string(ids.size()) + ";" + to_string(criterionIds.size());
++        case Categories:
++        {
++            if (n == categoryIds.size()) return section("CAV");
++            const auto& a = m_achievementCategories.at(categoryIds[n]);
++            j.record = categoryIds[n];
++            return "ACHI#CA#" + to_string(a.ID) + ";" + to_string(a.parentCategory) + ";" +
++                text(a.GetName(j.locale)) + ";" + to_string(a.sortOrder) + tail(categoryIds.size());
++        }
++        case Achievements:
++        {
++            if (n == ids.size()) return section("ACV");
++            const auto& a = m_achievements.at(ids[n]);
++            j.record = ids[n];
++            return "ACHI#AC#" + to_string(a.ID) + ";" + to_string(a.requiredFaction) + ";" +
++                to_string(a.parentAchievement) + ";" + text(a.GetName(j.locale)) + ";" +
++                text(a.GetDescription(j.locale)) + ";" + to_string(a.categoryId) + ";" +
++                to_string(a.points) + ";" + to_string(a.OrderInCategory) + ";" + to_string(a.flags) +
++                ";" + to_string(a.icon) + ";" + text(a.GetTitleReward(j.locale)) + ";" +
++                to_string(a.count) + ";" + to_string(a.refAchievement) + tail(ids.size());
++        }
++        case Criteria:
++        {
++            if (n == criterionIds.size()) return section("CRV");
++            const auto& c = m_achievementCriterias.at(criterionIds[n]);
++            j.record = criterionIds[n];
++            const auto& x = c.additionalRequirements;
++            return "ACHI#CR#" + to_string(c.ID) + ";" + to_string(c.referredAchievement) + ";" +
++                to_string(c.requiredType) + ";" + to_string(c.raw.field3) + ";" + to_string(c.raw.count) +
++                ";" + to_string(x[0].additionalRequirement_type) + ";" + to_string(x[0].additionalRequirement_value) +
++                ";" + to_string(x[1].additionalRequirement_type) + ";" + to_string(x[1].additionalRequirement_value) +
++                ";" + text(c.GetName(j.locale)) + ";" + to_string(c.flags) + ";" + to_string(c.timedType) +
++                ";" + to_string(c.timerStartEvent) + ";" + to_string(c.timeLimit) + ";" +
++                to_string(c.showOrder) + tail(criterionIds.size());
++        }
++        case Progress:
++        {
++            if (n == criterionIds.size()) { marker = true; return {}; }
++            const uint32 id = j.record = criterionIds[n];
++            const auto& c = m_achievementCriterias.at(id);
++            auto p = j.counters.find(id);
++            if (p != j.counters.end())
++            {
++                if (c.timeLimit && p->second.date + c.timeLimit < j.captured)
++                    return {};
++                return "ACHI#CH_CR#" + to_string(id) + ";" + to_string(p->second.counter) +
++                    ";" + to_string(uint32(p->second.date));
++            }
++            // Token CH_CR is actual progress only. An earned AC cannot prove
++            // the exact quantity. Legacy clients expect a display threshold.
++            auto owner = j.legacyOwners.find(c.referredAchievement);
++            if (owner == j.legacyOwners.end() || c.timeLimit)
++                return {};
++            return "ACHI#CH_CR#" + to_string(id) + ";" + to_string(std::max(1u, c.raw.count)) +
++                ";" + to_string(uint32(owner->second));
++        }
++        case Completions:
++        {
++            if (n == allIds.size()) { marker = true; return {}; }
++            j.record = allIds[n];
++            auto p = j.earned.find(j.record);
++            if (p == j.earned.end())
++                return {};
++            return "ACHI#CH_AC#" + to_string(p->first) + ";" + to_string(uint32(p->second.date));
++        }
++        case End:
++            marker = true;
++            if (j.token)
++                return "ACHI#END#" + to_string(j.token) + ";" + to_string(j.revision) +
++                    ";" + to_string(j.progress) + ";" + to_string(j.completions);
++            return {};
++        default: invalid = true; return {};
++    }
++}
++
++void AchievementsModule::PumpSync()
++{
++    const auto* cfg = GetConfig();
++    bool capturedThisUpdate = false;
++    size_t packets = cfg->syncMessages, budget = cfg->syncBytes;
++    // Separate budgets for sparse snapshot lookups and admission attempts.
++    size_t scans = 512, attempts = packets, visits = std::min<size_t>(jobs.size(), 32);
++    while (visits-- && scans && attempts && packets && budget && !jobs.empty())
++    {
++        auto it = jobs.upper_bound(lastServed);
++        if (it == jobs.end()) it = jobs.begin();
++        const uint32 id = lastServed = it->first;
++        auto& j = it->second;
++        auto socket = j.socket.lock();
++        auto found = m_playerMgrs.find(id);
++        Player* player = found == m_playerMgrs.end() ? nullptr : found->second.GetPlayer();
++        if (!cfg->enabled || !cfg->sendAddon || !socket || socket->IsClosed() || !player || !player->GetSession() ||
++            player->GetSession()->BackgroundSocket() != socket || player->GetSession()->GetPlayer() != player)
++        {
++            FinishSync(id, "inactive-session");
++            continue;
++        }
++        if (j.locale != GetPlayerLocale(player->GetSession()) ||
++            j.side != (player->GetTeam() == HORDE ? 0u : 1u) ||
++            (j.token && (cfg->syncRevision > 134217727 || j.revision != 16u * cfg->syncRevision + j.locale)))
++        {
++            FinishSync(id, "scope-changed");
++            continue;
++        }
++        if (Clock::now() - j.advanced > std::chrono::seconds(90))
++        {
++            FinishSync(id, "stalled");
++            continue;
++        }
++
++        size_t slice = std::min<size_t>(256, scans);
++        const char* finish = nullptr;
++        while (slice-- && attempts && packets && budget)
++        {
++            if (!j.frozen && (j.stage == Progress || j.stage == Completions))
++            {
++                // One sparse character copy per world tick. The world update
++                // runs after map updates. No manager iterators survive a tick.
++                if (capturedThisUpdate)
++                    break;
++                capturedThisUpdate = j.frozen = true;
++                j.captured = time(nullptr);
++                j.counters = found->second.m_criteriaProgress;
++                j.earned = found->second.m_completedAchievements;
++                if (!j.token)
++                {
++                    for (const auto& entry : j.earned)
++                    {
++                        if (!std::binary_search(factionIds[j.side].begin(), factionIds[j.side].end(), entry.first))
++                            continue;
++                        const auto& ac = m_achievements.at(entry.first);
++                        const uint32 owner = ac.refAchievement ? ac.refAchievement : ac.ID;
++                        auto list = GetAchievementCriteriaByAchievement(owner);
++                        if (!list || list->empty() || (ac.flags & (ACHIEVEMENT_FLAG_SUMM | ACHIEVEMENT_FLAG_COUNTER)) ||
++                            (ac.count && ac.count != list->size()))
++                            continue;
++                        auto& date = j.legacyOwners[owner];
++                        date = std::max(date, entry.second.date);
++                    }
++                }
++            }
++            --scans;
++            bool marker = false, invalid = false;
++            auto row = SyncRow(j, marker, invalid);
++            if (invalid)
++            {
++                ++j.rejected;
++                finish = "unrepresentable-text";
++                break;
++            }
++            if (!row.empty())
++            {
++                --attempts;
++                if (!j.counted)
++                {
++                    ++j.serialized;
++                    j.longest = std::max(j.longest, row.size());
++                    j.counted = true;
++                }
++                WorldPacket packet;
++#if EXPANSION == 0
++                ChatHandler::BuildChatPacket(packet, CHAT_MSG_SYSTEM, row.c_str(), LANG_UNIVERSAL);
++#else
++                ChatHandler::BuildChatPacket(packet, CHAT_MSG_WHISPER, row.c_str(), LANG_ADDON);
++#endif
++                const size_t bytes = packet.size() + 4; // packed ServerPktHeader
++                if (bytes > cfg->syncBytes)
++                {
++                    ++j.rejected;
++                    finish = "record-over-budget";
++                    break;
++                }
++                if (bytes > budget)
++                {
++                    // Return here first next tick so a large valid record cannot starve.
++                    lastServed = id ? id - 1 : UINT32_MAX;
++                    return;
++                }
++                if (!socket->TryBackgroundPacket(packet))
++                {
++                    ++j.deferred;
++                    break; // retry the identical frozen row
++                }
++                --packets;
++                budget -= bytes;
++                ++j.queued;
++                j.bytes += bytes;
++                if (j.stage == Progress) ++j.progress;
++                if (j.stage == Completions) ++j.completions;
++            }
++            j.counted = false;
++            j.advanced = Clock::now();
++            if (marker)
++            {
++                j.cursor = 0;
++                j.stage = (j.stage == Begin && !j.full) ? Progress : Stage(j.stage + 1);
++                if (j.stage == j.stop)
++                {
++                    finish = "queued";
++                    break;
++                }
++            }
++            else
++                ++j.cursor;
++        }
++        if (finish)
++            FinishSync(id, finish);
++    }
++}
+--- a/modules/achievements/src/AchievementsModule.cpp
++++ b/modules/achievements/src/AchievementsModule.cpp
+@@ -1,5 +1,9 @@
+ #include "AchievementsModule.h"
+ #include "AchievementScriptMgr.h"
++#include "Server/WorldSession.h"
++#include <algorithm>
++#include <charconv>
++#include <utf8.h>
+ 
+ #include "BattleGround/BattleGroundAB.h"
+ #include "BattleGround/BattleGroundAV.h"
+@@ -876,6 +880,23 @@
+     {
+     }
+ 
++    bool PlayerAchievementMgr::LiveSocket() const
++    {
++        if (!IsAddonEnabled() || !m_module->GetConfig()->sendAddon || !m_player->GetSession())
++            return false;
++        auto socket = lastSyncSocket.lock();
++        return socket && !socket->IsClosed() && m_player->GetSession()->BackgroundSocket() == socket &&
++            m_player->GetSession()->GetPlayer() == m_player;
++    }
++
++    // Administrative removals cannot be represented as an absolute AE.
++    void PlayerAchievementMgr::InvalidateSnapshot()
++    {
++        if (lastSyncToken && LiveSocket())
++            PSendAchievementMessage(m_player, "ACHI#INVALIDATE#%u", lastSyncToken);
++        m_module->FinishSync(m_player->GetGUIDLow(), "character-reset");
++    }
++
+     void PlayerAchievementMgr::Reset()
+     {
+         /*
+@@ -896,8 +917,11 @@
+         }
+         */
+ 
++        InvalidateSnapshot();
+         m_completedAchievements.clear();
+         m_criteriaProgress.clear();
++        removedCriteria.clear();
++        m_timedAchievements.clear();
+         DeleteFromDB(m_player->GetGUIDLow());
+ 
+         // // re-fill data
+@@ -1102,6 +1126,14 @@
+             }
+         }
+ 
++        // Erased entries no longer participate in the dirty-row loop below.
++        // If recreated since removal, that loop already replaces the old row.
++        for (uint32 id : removedCriteria)
++            if (!m_criteriaProgress.count(id))
++                CharacterDatabase.PExecute("DELETE FROM `character_achievement_progress` WHERE `guid` = '%u' AND `criteria` = '%u'",
++                    GetPlayer()->GetGUIDLow(), id);
++        removedCriteria.clear();
++
+         if (!m_criteriaProgress.empty()) 
+         {
+             for (CriteriaProgressMap::iterator iter = m_criteriaProgress.begin(); iter != m_criteriaProgress.end(); ++iter) 
+@@ -1142,8 +1174,8 @@
+                 Field* fields = playerAchievementsResult->Fetch();
+                 uint32 achievementId = fields[0].GetUInt16();
+ 
+-                // must not happen: cleanup at server startup in sAchievementsModule.LoadCompletedAchievements()
+-                AchievementEntry const* achievement = m_module->GetAchievement(achievementId);
++                // Filtered definitions may return on a subsequent deployment.
++                AchievementEntry const* achievement = m_module->GetAchievement(achievementId, false);
+                 if (!achievement)
+                 {
+                     continue;
+@@ -1169,9 +1201,7 @@
+                 AchievementCriteriaEntry const* criteria = m_module->GetAchievementCriteria(id, false);
+                 if (!criteria) 
+                 {
+-                    // we will remove not existed criteria for all characters
+-                    sLog.outError("achievement, Non-existing achievement criteria %u data removed from table `character_achievement_progress`.", id);
+-                    CharacterDatabase.PExecute("DELETE FROM `character_achievement_progress` WHERE `criteria` = '%u'", uint16(id));
++                    // A filtered or unavailable definition does not authorize a delete.
+                     continue;
+                 }
+ 
+@@ -1197,10 +1227,17 @@
+ 
+     bool PlayerAchievementMgr::AddAchievement(const AchievementEntry* achievement)
+     {
+-        if (achievement)
++        std::unordered_set<uint32> visited;
++        return GrantLinked(achievement, visited, 0);
++    }
++
++    bool PlayerAchievementMgr::GrantLinked(const AchievementEntry* achievement, std::unordered_set<uint32>& visited, size_t depth)
++    {
++        // Visit each definition at most once per command, even with cyclic links.
++        if (achievement && depth < 64 && visited.insert(achievement->ID).second)
+         {
+             const uint32 achievementId = achievement->refAchievement ? achievement->refAchievement : achievement->ID;
+-            if (!HasAchieved(achievementId))
++            if (!HasAchieved(achievement->ID))
+             {
+                 const AchievementCriteriaEntryList* criteriaList = m_module->GetAchievementCriteriaByAchievement(achievementId);
+                 if (criteriaList)
+@@ -1222,10 +1259,10 @@
+                             if (criteria->requiredType == ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_ACHIEVEMENT)
+                             {
+                                 const uint32 linkedAchievementID = criteria->complete_achievement.linkedAchievement;
+-                                const AchievementEntry* linkedAchievement = m_module->GetAchievement(linkedAchievementID);
+-                                if (achievement)
++                                const AchievementEntry* linkedAchievement = m_module->GetAchievement(linkedAchievementID, false);
++                                if (linkedAchievement)
+                                 {
+-                                    AddAchievement(linkedAchievement);
++                                    GrantLinked(linkedAchievement, visited, depth + 1);
+                                 }
+                             }
+ 
+@@ -1261,42 +1298,35 @@
+ 
+     bool PlayerAchievementMgr::RemoveAchievement(const AchievementEntry* achievement)
+     {
+-        if (achievement)
+-        {
+-            const uint32 achievementId = achievement->refAchievement ? achievement->refAchievement : achievement->ID;
+-            if (HasAchieved(achievementId))
+-            {
+-                CharacterDatabase.BeginTransaction();
++        if (!achievement || !HasAchieved(achievement->ID))
++            return false;
+ 
+-                CharacterDatabase.PExecute("DELETE FROM `character_achievement` WHERE `achievement` = '%u' AND `guid` = '%u'",
+-                    achievementId,
+-                    GetPlayer()->GetGUIDLow()
+-                );
++        // refAchievement identifies shared criteria, never the grant being removed.
++        const uint32 id = achievement->ID;
++        CharacterDatabase.BeginTransaction();
++        CharacterDatabase.PExecute("DELETE FROM `character_achievement` WHERE `achievement` = '%u' AND `guid` = '%u'",
++            id, GetPlayer()->GetGUIDLow());
+ 
+-                const AchievementCriteriaEntryList* criteriaList = m_module->GetAchievementCriteriaByAchievement(achievementId);
+-                if (criteriaList)
++        // Reset only criteria exclusive to this award. Other awards may need the
++        // shared counters even when they have not yet been completed.
++        if (!achievement->refAchievement && !m_module->GetAchievementByReferencedId(id))
++        {
++            if (auto criteria = m_module->GetAchievementCriteriaByAchievement(id))
++            {
++                for (auto entry : *criteria)
+                 {
+-                    for (AchievementCriteriaEntryList::const_iterator itr = criteriaList->begin(); itr != criteriaList->end(); ++itr)
+-                    {
+-                        const AchievementCriteriaEntry* criteria = *itr;
+-                        SetCriteriaProgress(criteria, 0);
+-
+-                        CharacterDatabase.PExecute("DELETE FROM `character_achievement_progress` WHERE `guid` = '%u' AND `criteria` = '%u'",
+-                            GetPlayer()->GetGUIDLow(),
+-                            criteria->ID
+-                        );
+-
+-                        m_criteriaProgress.erase(criteria->ID);
+-                    }
++                    CharacterDatabase.PExecute("DELETE FROM `character_achievement_progress` WHERE `guid` = '%u' AND `criteria` = '%u'",
++                        GetPlayer()->GetGUIDLow(), entry->ID);
++                    m_criteriaProgress.erase(entry->ID);
++                    removedCriteria.erase(entry->ID);
++                    m_timedAchievements.erase(entry->ID);
+                 }
+-
+-                m_completedAchievements.erase(achievementId);
+-
+-                CharacterDatabase.CommitTransaction();
+             }
+         }
+-
+-        return false;
++        InvalidateSnapshot();
++        m_completedAchievements.erase(id);
++        CharacterDatabase.CommitTransaction();
++        return true;
+     }
+ 
+     void PlayerAchievementMgr::SendAchievementEarned(AchievementEntry const* achievement) const
+@@ -1306,6 +1336,10 @@
+         if (GetPlayer()->GetSession()->PlayerLoading())
+             return;
+ 
++        // Token snapshots include these completions. Suppress legacy alerts.
++        if (lastSyncToken && (achievement->flags & ACHIEVEMENT_FLAG_HIDDEN) && LiveSocket())
++            PSendAchievementMessage(m_player, "ACHI#AE#%u;%u", achievement->ID, uint32(date));
++
+         // Don't send for achievements with ACHIEVEMENT_FLAG_TRACKING
+         if (achievement->flags & ACHIEVEMENT_FLAG_HIDDEN)
+             return;
+@@ -1388,7 +1422,7 @@
+         }
+ 
+         // Don't send if no Achiever addon
+-        if (m_module->GetConfig()->sendAddon && IsAddonEnabled())
++        if (LiveSocket())
+         {
+             PSendAchievementMessage
+             (
+@@ -1405,7 +1439,7 @@
+         if (!entry || !progress->changed) return;
+ 
+         // Don't send if no Achiever addon
+-        if (!IsAddonEnabled())
++        if (!LiveSocket())
+             return;
+ 
+         PSendAchievementMessage
+@@ -3243,36 +3277,7 @@
+             return;
+         }
+ 
+-        const uint8 playerLocale = GetPlayerLocale();
+-        const std::string& criteriaName = entry->GetName(playerLocale);
+-
+-       const AchievementEntry* achievement = m_module->GetAchievement(entry->referredAchievement);
+-        if (achievement)
+-        {
+-            const std::string& achievementName = achievement->GetName(playerLocale);
+-            const std::string& achievementDescription = achievement->GetDescription(playerLocale);
+-            if (!achievementName.empty())
+-            {
+-                // sLog.outError("achievement AchievementMgr::SetCriteriaProgress(%u, %u) %s [%s]", entry->ID, changeValue, m_player->GetName(), achievement->name[0]);
+-                std::string breadCrumbs;
+-                int32 categoryId = achievement->categoryId;
+-                do
+-                {
+-                    const AchievementCategoryEntry* category = m_module->GetAchievementCategory(categoryId);
+-                    if (category)
+-                    {
+-                        const std::string& categoryName = category->GetName(playerLocale);
+-                        if(!categoryName.empty())
+-                        {
+-                            categoryId = category->parentCategory;
+-                            breadCrumbs = std::string("[") +categoryName + std::string("]/") + breadCrumbs;
+-                        }
+-                    }
+-                } 
+-                while (categoryId != -1);
+-                sLog.outDebug("AchievementMgr::SetCriteriaProgress(%u) %s criteria(%s) for %s[%s], %u points (%s)", entry->ID, m_player->GetName(), criteriaName.c_str(), breadCrumbs.c_str(), achievementName.c_str(), achievement->points, achievementDescription.c_str());
+-            }
+-        }
++        sLog.outDebug("Achiever progress criterion=%u achievement=%u", entry->ID, entry->referredAchievement);
+ 
+         CriteriaProgress* progress = GetCriteriaProgress(entry);
+         if (!progress)
+@@ -3352,6 +3357,10 @@
+         // data << uint32(entry->ID);
+         // m_player->SendDirectMessage(&data);
+ 
++        // The live protocol carries absolute values, including timer expiry.
++        CriteriaProgress cleared{0, time(nullptr), true};
++        SendCriteriaUpdate(entry, &cleared, 0, false);
++        removedCriteria.insert(entry->ID);
+         m_criteriaProgress.erase(criteriaProgress);
+     }
+ 
+@@ -3439,33 +3448,7 @@
+         if (achievement->flags & ACHIEVEMENT_FLAG_COUNTER || HasAchieved(achievement->ID))
+             return;
+ 
+-        if (achievement) 
+-        {
+-            const uint8 playerLocale = GetPlayerLocale();
+-            const std::string& achievementName = achievement->GetName(playerLocale);
+-            const std::string& achievementDescription = achievement->GetDescription(playerLocale);
+-            if(!achievementName.empty())
+-            {
+-                // sLog.outError("achievement AchievementMgr::CompletedAchievement(%u) %s [%s] x%u points", achievement->ID, m_player->GetName(), achievement->name[0], achievement->points);
+-                std::string breadCrumbs;
+-                int32 categoryId = achievement->categoryId;
+-                do 
+-                {
+-                    const AchievementCategoryEntry* category = m_module->GetAchievementCategory(categoryId);
+-                    if (category) 
+-                    {
+-                        const std::string& categoryName = category->GetName(playerLocale);
+-                        if(!categoryName.empty())
+-                        {
+-                            categoryId = category->parentCategory;
+-                            breadCrumbs = std::string("[") + categoryName + std::string("]/") + breadCrumbs;
+-                        }
+-                    }
+-                } 
+-                while (categoryId != -1);
+-                sLog.outDebug("AchievementMgr::CompletedAchievement(%u) %s %s[%s], %u points (%s)", achievement->ID, m_player->GetName(), breadCrumbs.c_str(), achievementName.c_str(), achievement->points, achievementDescription.c_str());
+-            }
+-        }
++        sLog.outDebug("Achiever completed achievement=%u", achievement->ID);
+ 
+         CompletedAchievementData& ca = m_completedAchievements[achievement->ID];
+         ca.date = time(nullptr);
+@@ -3504,6 +3487,8 @@
+                             {
+                                 progress->changed = true;
+                                 progress->counter = 0;
++                                progress->date = time(nullptr);
++                                SendCriteriaUpdate(crt, progress, 0, false);
+                             }
+                         }
+                     }
+@@ -3650,47 +3635,7 @@
+ 
+     uint8 PlayerAchievementMgr::GetPlayerLocale() const
+     {
+-        uint8 localeIndex = 0;
+-        if (m_player)
+-        {
+-            const int playerLocaleIndex = m_player->GetSession()->GetSessionDbLocaleIndex();
+-            if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_koKR))
+-            {
+-                localeIndex = 2;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_frFR))
+-            {
+-                localeIndex = 3;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_deDE))
+-            {
+-                localeIndex = 4;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_zhCN))
+-            {
+-                localeIndex = 6;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_zhTW))
+-            {
+-                localeIndex = 8;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_esES))
+-            {
+-                localeIndex = 9;
+-            }
+-    #if MAX_LOCALE == 9
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_esMX))
+-            {
+-                localeIndex = 10;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_ruRU))
+-            {
+-                localeIndex = 11;
+-            }
+-    #endif
+-        }
+-
+-        return localeIndex;
++        return m_module->GetPlayerLocale(m_player ? m_player->GetSession() : nullptr);
+     }
+ 
+     AchievementsModule::AchievementsModule()
+@@ -3720,31 +3665,7 @@
+ 
+     void AchievementsModule::EnableAddon(Player* player, uint32 version)
+     {
+-        if (!GetConfig()->enabled)
+-            return;
+-
+-        if (!player)
+-            return;
+-
+-#ifdef ENABLE_PLAYERBOTS
+-        if (!player->isRealPlayer())
+-            return;
+-#endif
+-
+-        PlayerAchievementMgr* playerMgr = GetPlayerAchievementMgr(player);
+-        if (playerMgr)
+-        {
+-            if (!playerMgr->IsAddonEnabled())
+-            {
+-                GetAllCategories(player, version);
+-                GetAllAchievements(player, version);
+-                GetAllCriteria(player, version);
+-                GetCharacterCriteria(player);
+-                GetCharacterAchievements(player);
+-            }
+-
+-            playerMgr->EnableAddon(version);
+-        }
++        StartSync(player, version, 0);
+     }
+ 
+     bool AchievementsModule::AddAchievement(Player* player, uint32 achievementId)
+@@ -3774,7 +3695,7 @@
+             PlayerAchievementMgr* achievementMgr = GetPlayerAchievementMgr(player);
+             if (achievementMgr)
+             {
+-                const AchievementEntry* achievement = GetAchievement(achievementId);
++                const AchievementEntry* achievement = GetAchievement(achievementId, false);
+                 if (achievement)
+                 {
+                     return achievementMgr->RemoveAchievement(achievement);
+@@ -3785,312 +3706,7 @@
+         return false;
+     }
+ 
+-    void AchievementsModule::GetAllCategories(Player* player, uint32 version) const
+-    {
+-        if (!GetConfig()->enabled)
+-            return;
+-
+-        if (!player)
+-            return;
+-
+-#ifdef ENABLE_PLAYERBOTS
+-        if (!player->isRealPlayer())
+-            return;
+-#endif
+-
+-        if (version >= GetCurrentVersion())
+-            return;
+-
+-        uint32 i = 0;
+-        const auto count = m_achievementCategories.size();
+-        for (const auto& pair : m_achievementCategories)
+-        {
+-            const AchievementCategoryEntry* category = &pair.second;
+-            if (!category)
+-                continue;
+-
+-            if (category->patch > GetCurrentPatch())
+-                continue;
+-
+-            const std::string& categoryName = category->GetName(GetPlayerLocale(player->GetSession()));
+-            const char* name = categoryName.size() <= 2 ? "_" : categoryName.c_str();
+-
+-            PSendAchievementMessage
+-            (
+-                player,
+-                "ACHI#CA#%u;%i;%s;%i;%u;%u",
+-                category->ID,
+-                category->parentCategory,
+-                name,
+-                category->sortOrder,
+-                ++i,
+-                count
+-            );
+-        }
+-
+-        SendAchievementMessage(player, "ACHI#CAV#1");
+-    }
+-
+-    void AchievementsModule::GetAllAchievements(Player* player, uint32 version) const
+-    {
+-        if (!GetConfig()->enabled)
+-            return;
+-
+-        if (!player)
+-            return;
+-
+-#ifdef ENABLE_PLAYERBOTS
+-        if (!player->isRealPlayer())
+-            return;
+-#endif
+-
+-        if (version >= GetCurrentVersion())
+-            return;
+-
+-        uint32 i = 0;
+-        const auto count = m_achievements.size();
+-        for (const auto& pair : m_achievements) 
+-        {
+-            const AchievementEntry* achievement = &pair.second;
+-            if (!achievement)
+-                continue;
+-
+-            if (achievement->patch > GetCurrentPatch())
+-                continue;
+-
+-            if ((achievement->requiredFaction == ACHIEVEMENT_FACTION_HORDE && player->GetTeam() != HORDE) ||
+-                (achievement->requiredFaction == ACHIEVEMENT_FACTION_ALLIANCE && player->GetTeam() != ALLIANCE))
+-                continue;
+-
+-            const uint8 playerLocale = GetPlayerLocale(player->GetSession());
+-            const std::string& achievementName = achievement->GetName(playerLocale);
+-            const std::string& achievementDescription = achievement->GetDescription(playerLocale);
+-            const std::string& achievementTitleReward = achievement->GetTitleReward(playerLocale);
+-
+-            const char* name = achievementName.size() <= 2 ? "_" : achievementName.c_str();
+-            const char* description = achievementDescription.size() <= 2 ? "_" : achievementDescription.c_str();
+-            const char* titleReward = achievementTitleReward.size() <= 2 ? "_" : achievementTitleReward.c_str();
+-
+-            PSendAchievementMessage
+-            (
+-                player,
+-                "ACHI#AC#%u;%i;%i;%s;%s;%u;%u;%u;%i;%u;%s;%i;%u;%u;%u",
+-                achievement->ID,
+-                achievement->requiredFaction,
+-                achievement->parentAchievement,
+-                name,
+-                description,
+-                achievement->categoryId,
+-                achievement->points,
+-                achievement->OrderInCategory,
+-                achievement->flags,
+-                achievement->icon,
+-                titleReward,
+-                achievement->count,
+-                achievement->refAchievement,
+-                ++i,
+-                count
+-            );
+-        }
+-
+-        SendAchievementMessage(player, "ACHI#ACV#1");
+-    }
+-
+-    void AchievementsModule::GetAllCriteria(Player* player, uint32 version) const
+-    {
+-        if (!GetConfig()->enabled)
+-            return;
+-
+-        if (!player)
+-            return;
+-
+-#ifdef ENABLE_PLAYERBOTS
+-        if (!player->isRealPlayer())
+-            return;
+-#endif
+-
+-        if (version >= GetCurrentVersion())
+-            return;
+-
+-        const auto count = m_achievementCriterias.size();
+-        uint32 i = 0;
+-        for (const auto& pair : m_achievementCriterias)
+-        {
+-            const AchievementCriteriaEntry* criteria = &pair.second;
+-            const std::string& criteriaName = criteria->GetName(GetPlayerLocale(player->GetSession()));
+-            const char* name = criteriaName.size() <= 2 ? "_" : criteriaName.c_str();
+-
+-            PSendAchievementMessage
+-            (
+-                player,
+-                "ACHI#CR#%u;%i;%i;%i;%i;%i;%i;%i;%i;%s;%i;%i;%i;%i;%i;%u;%u",
+-                criteria->ID,
+-                criteria->referredAchievement,
+-                criteria->requiredType,
+-                criteria->raw.field3,
+-                criteria->raw.count,
+-                criteria->additionalRequirements[0].additionalRequirement_type,
+-                criteria->additionalRequirements[0].additionalRequirement_value,
+-                criteria->additionalRequirements[1].additionalRequirement_type,
+-                criteria->additionalRequirements[1].additionalRequirement_value,
+-                name,
+-                criteria->flags,
+-                criteria->timedType,
+-                criteria->timerStartEvent,
+-                criteria->timeLimit,
+-                criteria->showOrder,
+-                ++i,
+-                count
+-            );
+-        }
+-
+-        SendAchievementMessage(player, "ACHI#CRV#1");
+-    }
+-
+-    void AchievementsModule::GetCharacterCriteria(Player* player) const
+-    {
+-        if (!GetConfig()->enabled)
+-            return;
+-
+-        if (!player)
+-            return;
+-
+-#ifdef ENABLE_PLAYERBOTS
+-        if (!player->isRealPlayer())
+-            return;
+-#endif
+-
+-        const PlayerAchievementMgr* aMgr = GetPlayerAchievementMgr(player);
+-        if(aMgr)
+-        {
+-            std::vector<uint32> sentCriterias;
+-            std::unique_ptr<QueryResult> criteriaResult(CharacterDatabase.PQuery("SELECT `criteria`, `counter`, `date` FROM `character_achievement_progress` WHERE `guid` = '%u'", player->GetGUIDLow()));
+-            if (criteriaResult) 
+-            {
+-                do 
+-                {
+-                    Field* fields   = criteriaResult->Fetch();
+-                    uint32 id       = fields[0].GetUInt16();
+-                    uint32 counter  = fields[1].GetUInt32();
+-                    const auto date = time_t(fields[2].GetUInt32());
+-
+-                    const AchievementCriteriaEntry* criteria = GetAchievementCriteria(id, false);
+-                    if (!criteria) 
+-                    {
+-                        continue;
+-                    }
+-
+-                    if (criteria->timeLimit && time_t(date + criteria->timeLimit) < time(nullptr)) 
+-                    {
+-                        continue;
+-                    }
+-
+-                    PSendAchievementMessage
+-                    (
+-                        player,
+-                        "ACHI#CH_CR#%u;%i;%u",
+-                        id,
+-                        counter,
+-                        uint32(date)
+-                    );
+-
+-                    sentCriterias.push_back(id);
+-
+-                } 
+-                while (criteriaResult->NextRow());
+-            }
+-
+-            uint32 i = 0;
+-            for (const auto& pair: m_achievements) 
+-            {
+-                const AchievementEntry* achievement = &pair.second;
+-                if (!achievement)
+-                    continue;
+-
+-                if (achievement->patch > GetCurrentPatch())
+-                    continue;
+-
+-                if ((achievement->requiredFaction == ACHIEVEMENT_FACTION_HORDE && player->GetTeam() != HORDE) ||
+-                    (achievement->requiredFaction == ACHIEVEMENT_FACTION_ALLIANCE && player->GetTeam() != ALLIANCE))
+-                    continue;
+-
+-                // for achievement with referenced achievement criterias get from referenced and counter from self
+-                uint32 achievmentForTestId = achievement->refAchievement ? achievement->refAchievement : achievement->ID;
+-                uint32 achievmentForTestCount = achievement->count;
+-
+-                if (aMgr->HasAchieved(achievmentForTestId))
+-                {
+-                    const AchievementCriteriaEntryList* cList = GetAchievementCriteriaByAchievement(achievmentForTestId);
+-                    for (AchievementCriteriaEntryList::const_iterator i = cList->begin(); i != cList->end(); ++i)
+-                    {
+-                        const AchievementCriteriaEntry* achievementCriteria = (*i);
+-                        const AchievementEntry* achievementTemp = GetAchievement(achievementCriteria->referredAchievement);
+-                        if (!achievementTemp)
+-                            continue;
+-
+-                        // do not mark all criterias if only one was needed for achievement
+-                        if (achievementTemp->count == 1 && cList->size() > 1)
+-                            continue;
+-
+-                        if (std::find(sentCriterias.begin(), sentCriterias.end(), achievementCriteria->ID) != sentCriterias.end())
+-                            continue;
+-
+-                        PSendAchievementMessage
+-                        (
+-                            player,
+-                            "ACHI#CH_CR#%u;%i;%u",
+-                            achievementCriteria->ID,
+-                            std::max(uint32(1), achievementCriteria->raw.count),
+-                            uint32(time_t(time(nullptr)))
+-                        );
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
+-    void AchievementsModule::GetCharacterAchievements(Player* player) const
+-    {
+-        if (!GetConfig()->enabled)
+-            return;
+-
+-        if (!player)
+-            return;
+-
+-#ifdef ENABLE_PLAYERBOTS
+-        if (!player->isRealPlayer())
+-            return;
+-#endif
+-
+-        std::unique_ptr<QueryResult> achievementResult(CharacterDatabase.PQuery("SELECT `achievement`, `date` FROM `character_achievement` WHERE `guid` = '%u'", player->GetGUIDLow()));
+-        if (achievementResult) 
+-        {
+-            do 
+-            {
+-                Field* fields = achievementResult->Fetch();
+-                uint32 achievementid = fields[0].GetUInt16();
+-
+-                const AchievementEntry* achievement = GetAchievement(achievementid);
+-                if (!achievement) 
+-                {
+-                    continue;
+-                }
+-
+-                const auto date = time_t(fields[1].GetUInt32());
+-
+-
+-                PSendAchievementMessage
+-                (
+-                    player,
+-                    "ACHI#CH_AC#%u;%u",
+-                    achievementid,
+-                    uint32(date)
+-                );
+-
+-            } 
+-            while (achievementResult->NextRow());
+-        }
+-    }
++    #include "AchievementSync.inl"
+ 
+     bool AchievementsModule::IsStatisticCriteria(const AchievementCriteriaEntry* achievementCriteria) const
+     {
+@@ -4103,7 +3719,7 @@
+             return false;
+ 
+         const AchievementCategoryEntry* cat = GetAchievementCategory(achievement->categoryId);
+-        do
++        for (size_t left = m_achievementCategories.size(); cat && left; --left)
+         {
+             switch(cat->ID)
+             {
+@@ -4119,12 +3735,12 @@
+ 
+                 default:
+                 {
++                    if (cat->parentCategory < 0) return false;
+                     cat = GetAchievementCategory(cat->parentCategory);
+                     break;
+                 }
+             }
+         } 
+-        while (cat);
+ 
+         return false;
+     }
+@@ -4179,9 +3795,26 @@
+ 
+                 // Don't load the criteria of higher patches
+                 const AchievementEntry* achievement = GetAchievement(achievementID, false);
++                if (!achievement && GetConfig()->syncDiagnostics)
++                    sLog.outString("Achiever CR %u excluded, owner %u absent or filtered", criteriaID, achievementID);
+                 if (!achievement || achievement->patch > GetCurrentPatch())
+                     continue;
+ 
++                if (fields[2].GetUInt32() >= ACHIEVEMENT_CRITERIA_TYPE_TOTAL ||
++                    fields[5].GetUInt32() >= ACHIEVEMENT_CRITERIA_CONDITION_TOTAL ||
++                    fields[7].GetUInt32() >= ACHIEVEMENT_CRITERIA_CONDITION_TOTAL ||
++                    (fields[29].GetUInt32() && fields[27].GetUInt32() >= ACHIEVEMENT_TIMED_TYPE_MAX))
++                {
++                    validDefinitions = false;
++                    sLog.outError("Achiever invalid criterion index %u, synchronization disabled", criteriaID);
++                    continue;
++                }
++                if (m_achievementCriterias.count(criteriaID))
++                {
++                    sLog.outError("Achiever duplicate criteriaID %u, synchronization disabled", unsigned(criteriaID));
++                    validDefinitions = false;
++                    continue;
++                }
+                 AchievementCriteriaEntry* criteria = &m_achievementCriterias[criteriaID];
+ 
+                 criteria->ID = criteriaID;
+@@ -4449,8 +4082,8 @@
+         }
+         else
+         {
+-            sLog.outBasic(" server.loading", ">> Loaded 0 achievement criteria.");
+-            sLog.outBasic(" server.loading", " ");
++            sLog.outBasic(">> Loaded 0 achievement criteria.");
++            sLog.outBasic(" ");
+         }
+     }
+ 
+@@ -4471,6 +4104,12 @@
+                 if (patch > GetCurrentPatch())
+                     continue;
+ 
++                if (m_achievements.count(achievementID))
++                {
++                    sLog.outError("Achiever duplicate achievementID %u, synchronization disabled", unsigned(achievementID));
++                    validDefinitions = false;
++                    continue;
++                }
+                 AchievementEntry* achievement = &m_achievements[achievementID];
+ 
+                 achievement->ID = achievementID;
+@@ -4550,8 +4189,8 @@
+         }
+         else
+         {
+-            sLog.outBasic(" server.loading", ">> Loaded 0 achievements.");
+-            sLog.outBasic(" server.loading", " ");
++            sLog.outBasic(">> Loaded 0 achievements.");
++            sLog.outBasic(" ");
+         }
+     }
+ 
+@@ -4572,6 +4211,12 @@
+                 if (patch > GetCurrentPatch())
+                     continue;
+ 
++                if (m_achievementCategories.count(categoryID))
++                {
++                    sLog.outError("Achiever duplicate categoryID %u, synchronization disabled", unsigned(categoryID));
++                    validDefinitions = false;
++                    continue;
++                }
+                 AchievementCategoryEntry* category = &m_achievementCategories[categoryID];
+ 
+                 category->ID = categoryID;
+@@ -4590,11 +4235,12 @@
+                 category->name[11] = fields[13].GetCppString();
+                 category->name[12] = fields[14].GetCppString();
+                 category->name[13] = fields[15].GetCppString();
+-                category->name[14] = fields[17].GetCppString();
++                category->name[14] = fields[16].GetCppString();
+                 category->name[15] = fields[17].GetCppString();
+                 category->name_flags = fields[18].GetUInt32();
+                 category->sortOrder = fields[19].GetUInt32();
+                 category->patch = patch;
++                ++loaded;
+             }
+             while (result->NextRow());
+ 
+@@ -4602,8 +4248,8 @@
+         }
+         else
+         {
+-            sLog.outBasic(" server.loading", ">> Loaded 0 categories.");
+-            sLog.outBasic(" server.loading", " ");
++            sLog.outBasic(">> Loaded 0 categories.");
++            sLog.outBasic(" ");
+         }
+     }
+ 
+@@ -4617,8 +4263,8 @@
+ 
+         if (!result)
+         {
+-            sLog.outBasic(" server.loading", ">> Loaded 0 additional achievement criteria data. DB table `achievement_criteria_data` is empty.");
+-            sLog.outBasic(" server.loading", " ");
++            sLog.outBasic(">> Loaded 0 additional achievement criteria data. DB table `achievement_criteria_data` is empty.");
++            sLog.outBasic(" ");
+             return;
+         }
+ 
+@@ -4779,8 +4425,8 @@
+         auto result = CharacterDatabase.Query("SELECT achievement FROM character_achievement GROUP BY achievement");
+         if (!result)
+         {
+-            sLog.outBasic(" server.loading", ">> Loaded 0 completed achievements. DB table `character_achievement` is empty.");
+-            sLog.outBasic(" server.loading", " ");
++            sLog.outBasic(">> Loaded 0 completed achievements. DB table `character_achievement` is empty.");
++            sLog.outBasic(" ");
+             return;
+         }
+ 
+@@ -4792,9 +4438,7 @@
+             const AchievementEntry* achievement = GetAchievement(achievementId, false);
+             if (!achievement) 
+             {
+-                // Remove non existent achievements from all characters
+-                sLog.outError("achievement Non-existing achievement %u data removed from table `character_achievement`.", achievementId);
+-                CharacterDatabase.PExecute("DELETE FROM `character_achievement` WHERE `achievement` = '%u'", uint16(achievementId));
++                // A filtered or unavailable definition does not authorize a delete.
+                 continue;
+             }
+             else if (achievement->flags & (ACHIEVEMENT_FLAG_REALM_FIRST_REACH | ACHIEVEMENT_FLAG_REALM_FIRST_KILL))
+@@ -4816,8 +4460,8 @@
+         auto result = WorldDatabase.Query("SELECT `ID`, `TitleA`, `TitleH`, `ItemID`, `Sender`, `Subject`, `Body`, `MailTemplateID` FROM `achievement_reward`");
+         if (!result)
+         {
+-            sLog.outBasic(" server.loading", ">> Loaded 0 achievement rewards. DB table `achievement_reward` is empty.");
+-            sLog.outBasic(" server.loading", " ");
++            sLog.outBasic(">> Loaded 0 achievement rewards. DB table `achievement_reward` is empty.");
++            sLog.outBasic(" ");
+             return;
+         }
+ 
+@@ -4938,8 +4582,8 @@
+ 
+         if (!result)
+         {
+-            sLog.outBasic(" server.loading", ">> Loaded 0 achievement reward locale strings.  DB table `achievement_reward_locale` is empty");
+-            sLog.outBasic(" server.loading", " ");
++            sLog.outBasic(">> Loaded 0 achievement reward locale strings.  DB table `achievement_reward_locale` is empty");
++            sLog.outBasic(" ");
+             return;
+         }
+ 
+@@ -4975,6 +4619,7 @@
+             LoadAchievementList();
+             LoadAchievementCategories();
+             LoadAchievementCriteriaList();
++            IndexDefinitions();
+             sLog.outString("Loading Achievement Scripts...");
+             sAchievementScriptMgr.Initialize(this);
+             sAchievementScriptMgr.LoadDatabase();
+@@ -4991,47 +4636,23 @@
+ 
+     uint8 AchievementsModule::GetPlayerLocale(WorldSession* session) const
+     {
+-        uint8 localeIndex = 0;
+-        if (session)
+-        {
+-            const int playerLocaleIndex = session->GetSessionDbLocaleIndex();
+-            if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_koKR))
+-            {
+-                localeIndex = 2;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_frFR))
+-            {
+-                localeIndex = 3;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_deDE))
+-            {
+-                localeIndex = 4;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_zhCN))
+-            {
+-                localeIndex = 6;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_zhTW))
+-            {
+-                localeIndex = 8;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_esES))
+-            {
+-                localeIndex = 9;
+-            }
++        // Unavailable DB locales and the default locale share index -1.
++        // Map the session locale directly to the module's language columns.
++        if (!session) return 0;
++        switch (session->GetSessionDbcLocale())
++        {
++            case LOCALE_koKR: return 2;
++            case LOCALE_frFR: return 3;
++            case LOCALE_deDE: return 4;
++            case LOCALE_zhCN: return 6;
++            case LOCALE_zhTW: return 8;
++            case LOCALE_esES: return 9;
+ #if MAX_LOCALE == 9
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_esMX))
+-            {
+-                localeIndex = 10;
+-            }
+-            else if (playerLocaleIndex == sObjectMgr.GetStorageLocaleIndexFor(LOCALE_ruRU))
+-            {
+-                localeIndex = 11;
+-            }
++            case LOCALE_esMX: return 10;
++            case LOCALE_ruRU: return 11;
+ #endif
++            default: return 0;
+         }
+-
+-        return localeIndex;
+     }
+ 
+     void AchievementsModule::OnPreCharacterCreated(Player* player)
+@@ -5065,7 +4686,13 @@
+ #endif
+                 // Create the player achievement manager
+                 const uint32 playerId = player->GetObjectGuid().GetCounter();
+-                auto pair = m_playerMgrs.insert(std::make_pair(playerId, PlayerAchievementMgr(player, this)));
++                auto previous = m_playerMgrs.find(playerId);
++                if (previous != m_playerMgrs.end() && previous->second.GetPlayer() != player)
++                {
++                    FinishSync(playerId, "player-replaced");
++                    m_playerMgrs.erase(previous);
++                }
++                auto pair = m_playerMgrs.try_emplace(playerId, player, this);
+             
+                 // Load the player achievements
+                 PlayerAchievementMgr* playerMgr = &pair.first->second;
+@@ -5079,14 +4706,14 @@
+ 
+     void AchievementsModule::OnLogOut(Player* player)
+     {
+-        if (GetConfig()->enabled)
++        if (!player)
++            return;
++        const uint32 id = player->GetObjectGuid().GetCounter();
++        auto it = m_playerMgrs.find(id);
++        if (it != m_playerMgrs.end() && it->second.GetPlayer() == player)
+         {
+-            if (player)
+-            {
+-                // Delete the player achievement manager
+-                const uint32 playerId = player->GetObjectGuid().GetCounter();
+-                m_playerMgrs.erase(playerId);
+-            }
++            FinishSync(id, "logout");
++            m_playerMgrs.erase(it);
+         }
+     }
+ 
+@@ -5693,7 +5320,7 @@
+             {
+                 const uint32 playerId = player->GetObjectGuid().GetCounter();
+                 auto playerMgrIt = m_playerMgrs.find(playerId);
+-                if (playerMgrIt != m_playerMgrs.end())
++                if (playerMgrIt != m_playerMgrs.end() && playerMgrIt->second.GetPlayer() == player)
+                 {
+                     playerMgr = &playerMgrIt->second;
+                 }
+@@ -5704,7 +5331,6 @@
+                     return nullptr;
+ #endif
+ 
+-                MANGOS_ASSERT(playerMgr);
+                 return playerMgr;
+             }
+         }
+@@ -5721,7 +5347,7 @@
+             {
+                 const uint32 playerId = player->GetObjectGuid().GetCounter();
+                 auto playerMgrIt = m_playerMgrs.find(playerId);
+-                if (playerMgrIt != m_playerMgrs.end())
++                if (playerMgrIt != m_playerMgrs.end() && playerMgrIt->second.GetPlayer() == player)
+                 {
+                     playerMgr = &playerMgrIt->second;
+                 }
+@@ -5732,7 +5358,6 @@
+                     return nullptr;
+ #endif
+ 
+-                MANGOS_ASSERT(playerMgr);
+                 return playerMgr;
+             }
+         }
+@@ -6030,6 +5655,7 @@
+                 pair.second.UpdateTimedAchievements(elapsed);
+             }
+         }
++        PumpSync();
+     }
+ 
+     void AchievementsModule::OnLoadFromDB(Player* player)
+@@ -6163,6 +5789,7 @@
+     {
+         static std::vector<ModuleChatCommand> commandTable =
+         {
++            { "syncAchiever", std::bind(&AchievementsModule::HandleSyncAchiever, this, std::placeholders::_1, std::placeholders::_2), SEC_PLAYER },
+             { "enableAchiever", std::bind(&AchievementsModule::HandleEnableAchiever, this, std::placeholders::_1, std::placeholders::_2), SEC_PLAYER },
+             { "getCategories", std::bind(&AchievementsModule::HandleGetCategories, this, std::placeholders::_1, std::placeholders::_2), SEC_GAMEMASTER },
+             { "getAchievements", std::bind(&AchievementsModule::HandleGetAchievements, this, std::placeholders::_1, std::placeholders::_2), SEC_GAMEMASTER },
+@@ -6177,34 +5804,11 @@
+ 
+     bool GetNumberFromString(const std::string& input, int32& number)
+     {
+-        bool valid = !input.empty();
+-        if (valid)
+-        {
+-            // Check for sign character at the beginning
+-            size_t start = 0;
+-            if (input[0] == '+' || input[0] == '-')
+-            {
+-                start = 1;
+-            }
+-
+-            // Loop through each character to check if it's a digit
+-            for (size_t i = start; i < input.size(); ++i)
+-            {
+-                if (!std::isdigit(input[i]))
+-                {
+-                    // Non-numeric character found
+-                    valid = false;
+-                    break;
+-                }
+-            }
+-        }
+-
+-        if (valid)
+-        {
+-            number = std::stoi(input);
+-        }
+-
+-        return valid;
++        if (input.empty() || input.size() > 11)
++            return false;
++        const char* end = input.data() + input.size();
++        const auto parsed = std::from_chars(input.data(), end, number);
++        return parsed.ec == std::errc{} && parsed.ptr == end;
+     }
+ 
+     bool GetAchievementIdFromString(const std::string& input, int32& achievementId)
+@@ -6231,25 +5835,24 @@
+ 
+     bool AchievementsModule::HandleEnableAchiever(WorldSession* session, const std::string& args)
+     {
+-        if (GetConfig()->enabled)
+-        {
+-            Player* player = session->GetPlayer();
+-            if (player)
+-            {
+-                int32 version = 0;
+-                if (GetNumberFromString(args, version))
+-                {
+-                    if (!HasAddon(player))
+-                    {
+-                        EnableAddon(player, version);
+-                    }
+-
+-                    return true;
+-                }
+-            }
+-        }
++        if (!GetConfig()->enabled || !session->GetPlayer() || (args != "0" && args != "1"))
++            return false;
++        EnableAddon(session->GetPlayer(), args == "1" ? 1 : 0);
++        return true;
++    }
+ 
+-        return false;
++    bool AchievementsModule::HandleSyncAchiever(WorldSession* session, const std::string& args)
++    {
++        if (args.size() > 21 || args.find_first_not_of("0123456789 ") != std::string::npos)
++            return false;
++        auto pos = args.find(' ');
++        int32 token, version;
++        if (!GetConfig()->enabled || !session->GetPlayer() || pos == std::string::npos ||
++            !GetNumberFromString(args.substr(0, pos), token) || token <= 0 ||
++            !GetNumberFromString(args.substr(pos + 1), version) || version < 0)
++            return false;
++        StartSync(session->GetPlayer(), version, token);
++        return true;
+     }
+ 
+     bool AchievementsModule::HandleGetCategories(WorldSession* session, const std::string& args)
+@@ -6262,7 +5865,7 @@
+                 int32 version = 0;
+                 if (GetNumberFromString(args, version))
+                 {
+-                    GetAllCategories(player, version);
++                    if (version == 0) StartSync(player, 0, 0, Categories);
+                     return true;
+                 }
+             }
+@@ -6281,7 +5884,7 @@
+                 int32 version = 0;
+                 if (GetNumberFromString(args, version))
+                 {
+-                    GetAllAchievements(player, version);
++                    if (version == 0) StartSync(player, 0, 0, Achievements);
+                     return true;
+                 }
+             }
+@@ -6300,7 +5903,7 @@
+                 int32 version = 0;
+                 if (GetNumberFromString(args, version))
+                 {
+-                    GetAllCriteria(player, version);
++                    if (version == 0) StartSync(player, 0, 0, Criteria);
+                     return true;
+                 }
+             }
+@@ -6316,7 +5919,7 @@
+             Player* player = session->GetPlayer();
+             if (player)
+             {
+-                GetCharacterCriteria(player);
++                StartSync(player, 1, 0, Progress);
+                 return true;
+             }
+         }
+@@ -6422,7 +6025,6 @@
+             return &it->second;
+         }
+ 
+-        MANGOS_ASSERT(false);
+         return nullptr;
+     }
+ }
+--- a/modules/achievements/src/AchievementsModule.h
++++ b/modules/achievements/src/AchievementsModule.h
+@@ -8,9 +8,14 @@
+ 
+ #include <map>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <string>
+ #include <chrono>
+ #include <array>
++#include <memory>
++#include <vector>
++
++class WorldSocket;
+ 
+ namespace cmangos_module
+ {
+@@ -769,13 +774,21 @@
+ 
+         uint8 GetPlayerLocale() const;
+         void SyncAccountAcchievements();
++        bool GrantLinked(const AchievementEntry* entry, std::unordered_set<uint32>& visited, size_t depth);
+ 
+         Player* m_player;
+         CriteriaProgressMap m_criteriaProgress;
++        std::unordered_set<uint32> removedCriteria; // pending per-character deletes
+         CompletedAchievementMap m_completedAchievements;
+         typedef std::map<uint32, uint32> TimedAchievementMap;
+         TimedAchievementMap m_timedAchievements;      // Criteria id/time left in MS
+ 
++        friend class AchievementsModule;
++        std::weak_ptr<WorldSocket> lastSyncSocket;
++        std::chrono::steady_clock::time_point lastSyncStart{};
++        uint32 lastSyncToken = 0;
++        bool LiveSocket() const;
++        void InvalidateSnapshot();
+         bool m_addonEnabled;
+         uint32 m_version;
+         AchievementsModule* m_module;
+@@ -895,12 +908,7 @@
+         bool IsStatisticCriteria(AchievementCriteriaEntry const* achievementCriteria) const;
+         bool isStatisticAchievement(AchievementEntry const* achievement) const;
+ 
+-        void GetAllCategories(Player* player, uint32 version) const;
+-        void GetAllAchievements(Player* player, uint32 version) const;
+-        void GetAllCriteria(Player* player, uint32 version) const;
+-
+-        void GetCharacterCriteria(Player* player) const;
+-        void GetCharacterAchievements(Player* player) const;
++        bool HandleSyncAchiever(WorldSession* session, const std::string& args);
+ 
+         bool HasAddon(Player* player) const;
+         void EnableAddon(Player* player, uint32 version);
+@@ -982,6 +990,34 @@
+         const PlayerAchievementMgr* GetPlayerAchievementMgr(const Player* player) const;
+ 
+     private:
++        enum Stage { Begin, Categories, Achievements, Criteria, Progress, Completions, End, Done };
++        using Clock = std::chrono::steady_clock;
++        struct Sync
++        {
++            std::weak_ptr<WorldSocket> socket;
++            Clock::time_point start = Clock::now(), advanced = start;
++            Stage stage = Begin, stop = Done;
++            uint32 token = 0, revision = 1, side = 0, locale = 0;
++            bool full = false;
++            size_t cursor = 0, expected = 0, serialized = 0, queued = 0, rejected = 0;
++            size_t bytes = 0, longest = 0, progress = 0, completions = 0;
++            bool counted = false, frozen = false;
++            size_t deferred = 0;
++            uint32 record = 0;
++            time_t captured = 0;
++            CriteriaProgressMap counters;
++            CompletedAchievementMap earned;
++            std::unordered_map<uint32, time_t> legacyOwners;
++        };
++        bool validDefinitions = true;
++        std::map<uint32, Sync> jobs;
++        uint32 lastServed = 0;
++        std::vector<uint32> categoryIds, criterionIds, allIds, factionIds[2];
++        void IndexDefinitions();
++        void StartSync(Player* player, uint32 version, uint32 token, Stage only = Begin);
++        void FinishSync(uint32 id, const char* reason);
++        void PumpSync();
++        std::string SyncRow(Sync& job, bool& marker, bool& invalid);
+         std::unordered_map<uint32, AchievementEntry> m_achievements;
+         std::unordered_map<uint32, AchievementCategoryEntry> m_achievementCategories;
+         std::unordered_map<uint32, AchievementCriteriaEntry> m_achievementCriterias;
+--- a/modules/achievements/src/AchievementsModuleConfig.cpp
++++ b/modules/achievements/src/AchievementsModuleConfig.cpp
+@@ -1,4 +1,5 @@
+ #include "AchievementsModuleConfig.h"
++#include <algorithm>
+ 
+ namespace cmangos_module
+ {
+@@ -26,6 +27,10 @@
+         randomBotsRealmFirst = config.GetBoolDefault("Achievements.RandomBotsRealmFirst", false);
+         accountAchievements = config.GetBoolDefault("Achievements.AccountAchievenemts", false);
+         effectId = config.GetIntDefault("Achievements.EffectId", 0);
++        syncMessages = std::clamp<int>(config.GetIntDefault("Achievements.SyncMessages", 8), 1, 32);
++        syncBytes = std::clamp<int>(config.GetIntDefault("Achievements.SyncBytes", 2048), 512, 16384);
++        syncRevision = std::max<int>(1, config.GetIntDefault("Achievements.SyncRevision", 1));
++        syncDiagnostics = config.GetBoolDefault("Achievements.SyncDiagnostics", false);
+         return true;
+     }
+ }
+\ No newline at end of file
+--- a/modules/achievements/src/AchievementsModuleConfig.h
++++ b/modules/achievements/src/AchievementsModuleConfig.h
+@@ -250,5 +250,7 @@
+         bool randomBotsRealmFirst;
+         bool accountAchievements;
+         uint32 effectId;
++        uint32 syncMessages = 8, syncBytes = 2048, syncRevision = 1;
++        bool syncDiagnostics = false;
+     };
+ }
+\ No newline at end of file
+--- a/modules/achievements/src/achievements.conf.dist.in
++++ b/modules/achievements/src/achievements.conf.dist.in
+@@ -53,4 +53,12 @@
+ Achievements.RandomBots = 0
+ Achievements.RandomBotsRealmFirst = 0
+ Achievements.AccountAchievenemts = 0
+-Achievements.EffectId = 146
+\ No newline at end of file
++Achievements.EffectId = 146
++# Global limits per world update, including chat and world packet headers.
++# Keep SyncBytes large enough for the longest complete localized record.
++Achievements.SyncMessages = 8
++Achievements.SyncBytes = 2048
++# Dataset revision 1..134217727. Increment for content, translation or filter edits.
++# Token wire revision = 16 * SyncRevision + effective language column. Legacy stays 1.
++Achievements.SyncRevision = 1
++Achievements.SyncDiagnostics = 0

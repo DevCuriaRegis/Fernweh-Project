@@ -18,7 +18,7 @@
 
 ## Engineering previews
 
-- [Achiever IF6-R2 integration notes](docs/achiever-if6-r2-preview.md) — downstream AddOn and server patch changes, compatibility, and installation prerequisites; downloads pending.
+- [Achiever IF6-R2 integration notes](docs/achiever-if6-r2-preview.md) — downstream AddOn and server patch changes, compatibility, and installation prerequisites; [two GPL-covered server patches published](engineering/achiever-if6-r2/README.md), complete integration kit pending.
 - [Website v0.4.0-rc.1 — The Renaissance](https://github.com/DevCuriaRegis/Fernweh-Website/releases/tag/v0.4.0-rc.1) — downloadable experimental prerelease with installation guides; independent Foundry acceptance pending. See the [candidate notes](https://github.com/DevCuriaRegis/Fernweh-Website/blob/main/docs/v0.4.0-rc.1-preview.md).
 
 ## Why Fernweh exists

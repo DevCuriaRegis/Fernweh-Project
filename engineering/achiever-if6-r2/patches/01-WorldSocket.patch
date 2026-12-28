@@ -1,0 +1,655 @@
+diff --git a/game/Server/WorldSession.cpp b/game/Server/WorldSession.cpp
+index 9030684..3e63f06 100644
+--- a/game/Server/WorldSession.cpp
++++ b/game/Server/WorldSession.cpp
+@@ -106,19 +106,17 @@ WorldSession::WorldSession(uint32 id, WorldSocket* sock, AccountTypes sec, uint8
+ /// WorldSession destructor
+ WorldSession::~WorldSession()
+ {
+-    ///- unload player if not unloaded
+-    if (_player)
+-        LogoutPlayer();
+-
+-    // marks this session as finalized in the socket which references (BUT DOES NOT OWN) it.
+-    // this lets the socket handling code know that the socket can be safely deleted
++    if (m_requestSocket)
++        m_requestSocket->Close();
+     if (m_socket)
+     {
+-        if (!m_socket->IsClosed())
+-            m_socket->Close();
+-
++        m_socket->Close();
+         m_socket->FinalizeSession();
+     }
++
++    ///- unload player if not unloaded
++    if (_player)
++        LogoutPlayer();
+ }
+ 
+ void WorldSession::SetOffline()
+@@ -159,12 +157,14 @@ void WorldSession::SetInCharSelection()
+     m_kickTime = time(nullptr) + 15 * 60;
+ }
+ 
+-bool WorldSession::RequestNewSocket(WorldSocket* socket)
++bool WorldSession::RequestNewSocket(WorldSocket* socket, LocaleConstant locale)
+ {
+     if (m_requestSocket)
+         return false;
+ 
+     m_requestSocket = socket->shared_from_this();
++    m_sessionDbcLocale = sWorld.GetAvailableDbcLocale(locale);
++    m_sessionDbLocaleIndex = sObjectMgr.GetStorageLocaleIndexFor(locale);
+     m_sessionState = WORLD_SESSION_STATE_CREATED;
+     return true;
+ }
+@@ -370,7 +370,7 @@ bool WorldSession::Update(uint32 /*diff*/)
+ 
+     ///- Retrieve packets from the receive queue and call the appropriate handlers
+     /// not process packets if socket already closed
+-    while (m_socket && !m_socket->IsClosed() && !recvQueueCopy.empty())
++    while (!m_requestSocket && m_socket && !m_socket->IsClosed() && !recvQueueCopy.empty())
+     {
+         // sLog.outError("MOEP: %s (0x%.4X)", packet->GetOpcodeName(), packet->GetOpcode());
+ 
+@@ -460,13 +460,20 @@ bool WorldSession::Update(uint32 /*diff*/)
+         {
+             if (m_requestSocket)
+             {
+-                std::lock_guard<std::mutex> guard(m_recvQueueLock);
+                 if (!IsOffline())
+                     SetOffline();
+ 
++                // Detach before acquiring queue locks. Never deliver old
++                // connection packets to the replacement session.
++                {
++                    std::scoped_lock queues(m_recvQueueLock, m_recvQueueMapLock);
++                    m_recvQueue.clear();
++                    m_recvQueueMap.clear();
++                }
+                 m_socket = m_requestSocket;
++                m_socket->ResumeSession(this);
+                 m_requestSocket = nullptr;
+-                sLog.outDetail("New Session key %s", m_socket->GetSessionKey().AsHexStr());
++                sLog.outDetail("Replacement world socket attached");
+             }
+             
+             if (m_inQueue)
+@@ -787,6 +794,7 @@ void WorldSession::LogoutPlayer()
+         if (m_socket)
+         {
+             m_socket->Close();
++            m_socket->FinalizeSession();
+             m_socket = nullptr;
+         }
+         m_kickSession = false;
+diff --git a/game/Server/WorldSession.h b/game/Server/WorldSession.h
+index 684113f..62f8433 100644
+--- a/game/Server/WorldSession.h
++++ b/game/Server/WorldSession.h
+@@ -226,7 +226,12 @@ class WorldSession
+         void SetInCharSelection();
+ 
+         // Request set offline, close socket and put session offline
+-        bool RequestNewSocket(WorldSocket* socket);
++        bool RequestNewSocket(WorldSocket* socket, LocaleConstant locale);
++        // World-thread only. A replacement socket is a new synchronization session.
++        std::shared_ptr<WorldSocket> BackgroundSocket() const
++        {
++            return m_sessionState == WORLD_SESSION_STATE_READY ? m_socket : nullptr;
++        }
+         bool IsOffline() const { return m_sessionState == WORLD_SESSION_STATE_OFFLINE; }
+         // a session without socket, a bot or a player waiting to reconnect, has no client to answer the server
+         bool HasClient() const { return m_socket != nullptr; }
+diff --git a/game/Server/WorldSocket.cpp b/game/Server/WorldSocket.cpp
+index 0910a05..ecc039a 100644
+--- a/game/Server/WorldSocket.cpp
++++ b/game/Server/WorldSocket.cpp
+@@ -119,57 +119,187 @@ std::deque<uint32> WorldSocket::GetIncOpcodeHistory()
+ }
+ 
+ WorldSocket::WorldSocket(boost::asio::io_context& context) : AsyncSocket(context), m_lastPingTime(std::chrono::system_clock::time_point::min()), m_overSpeedPings(0),
+-    m_session(nullptr), m_seed(urand()), m_loggingPackets(false)
++    m_session(nullptr), m_seed(urand()), m_io(boost::asio::make_strand(context)), m_loggingPackets(false)
+ {
+ }
+ 
+ void WorldSocket::SendPacket(const WorldPacket& pct)
+ {
+-    if (IsClosed())
+-        return;
+-
+-    if (sPacketLog->CanLogPacket() && IsLoggingPackets())
+-        sPacketLog->LogPacket(pct, SERVER_TO_CLIENT, GetRemoteIpAddress(), GetRemotePort());
++    QueuePacket(pct, false);
++}
+ 
+-    // Dump outgoing packet.
+-    sLog.outWorldPacketDump(GetRemoteEndpoint().c_str(), pct.GetOpcode(), pct.GetOpcodeName(), pct, false);
++// AsyncListener calls Start only after accept completes. From then on all
++// access to the TCP socket, including composed continuations, uses m_io.
++bool WorldSocket::Start()
++{
++    boost::asio::post(m_io, [self = shared_from_this()]
++    {
++        try
++        {
++            if (!self->IsClosed() && !self->AsyncSocket::Start())
++                self->Close();
++        }
++        catch (...) { self->Close(); }
++    });
++    return true;
++}
+ 
+-    // encrypt thread unsafe due to being executed from map contexts frequently - TODO: move to post service context in future
++void WorldSocket::Read(char* data, size_t size,
++    std::function<void(const boost::system::error_code&, size_t)> handler)
++{
+     std::lock_guard<std::mutex> guard(m_worldSocketMutex);
++    if (IsClosed())
++        return;
++    boost::asio::async_read(GetAsioSocket(), boost::asio::buffer(data, size),
++        boost::asio::bind_executor(m_io, [self = shared_from_this(), handler = std::move(handler)]
++        (const boost::system::error_code& ec, size_t n)
++        {
++            if (self->IsClosed())
++                return;
++            try { handler(ec, n); }
++            catch (...) { self->Close(); }
++        }));
++}
+ 
+-    ServerPktHeader header;
+-
+-    header.cmd = pct.GetOpcode();
+-    EndianConvert(header.cmd);
+-
+-    header.size = static_cast<uint16>(pct.size() + 2);
+-    EndianConvertReverse(header.size);
++void WorldSocket::Close()
++{
++    std::lock_guard<std::mutex> guard(m_worldSocketMutex);
++    CloseLocked();
++}
+ 
+-    m_crypt.EncryptSend(reinterpret_cast<uint8*>(&header), sizeof(header));
++void WorldSocket::CloseLocked()
++{
++    if (m_closing.exchange(true))
++        return;
++    // The outstanding operation retains its own reference to the front.
++    m_writes.clear();
++    m_backgroundWrites = m_pendingBytes = 0;
++    try
++    {
++        boost::asio::post(m_io, [self = shared_from_this()] { self->Shutdown(); });
++    }
++    catch (...)
++    {
++        // Never close TCP off-strand, even if allocation failed.
++        if (m_io.running_in_this_thread())
++            Shutdown();
++        else
++            sLog.outError("WorldSocket could not schedule shutdown");
++    }
++}
+ 
+-    uint32 opcode = pct.GetOpcode();
++void WorldSocket::Shutdown()
++{
++    boost::system::error_code ec;
++    auto& socket = GetAsioSocket();
++    socket.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
++    socket.close(ec);
++    if (ec)
++        sLog.outError("WorldSocket close error %d", ec.value());
++}
+ 
+-    m_opcodeHistoryOut.push_front(uint32(opcode));
+-    if (m_opcodeHistoryOut.size() > 50)
+-        m_opcodeHistoryOut.resize(30);
++bool WorldSocket::QueuePacket(const WorldPacket& pct, bool background)
++{
++    if (IsClosed())
++        return false;
++    std::lock_guard<std::mutex> guard(m_worldSocketMutex);
++    if (IsClosed() || m_drainAuth)
++        return false;
++    // A shallow mixed queue admits one background frame, even if never empty.
++    // Deeper queues must first service 64 gameplay frames. Reserve
++    // capacity near saturation and never overtake an encrypted frame.
++    const bool pressure = m_writes.size() >= 64 || m_pendingBytes >= 65536;
++    if (background && (m_backgroundWrites >= 8 ||
++        (m_writes.size() != m_backgroundWrites &&
++         (m_backgroundWrites || (pressure && m_serviceCredit < 64) ||
++          m_writes.size() >= 16320 || m_pendingBytes >= 15 * 1024 * 1024))))
++        return false;
++    if (pct.size() > 65533 || m_writes.size() >= 16384 ||
++        m_pendingBytes + sizeof(ServerPktHeader) + pct.size() > 16 * 1024 * 1024)
++    {
++        if (!background)
++            CloseLocked();
++        return false;
++    }
+ 
+-    if (pct.size() > 0)
++    try
+     {
+-        // allocate array for full message
+-        std::shared_ptr<std::vector<char>> fullMessage = std::make_shared<std::vector<char>>(header.headerSize() + pct.size());
+-        std::memcpy(fullMessage->data(), header.data(), header.headerSize()); // copy header
+-        std::memcpy((fullMessage->data() + header.headerSize()), reinterpret_cast<const char*>(pct.contents()), pct.size()); // copy packet
+-        auto self(shared_from_this());
+-        Write(fullMessage->data(), fullMessage->size(), [self, fullMessage](const boost::system::error_code& /*error*/, std::size_t /*written*/) {});
++        if (sPacketLog->CanLogPacket() && IsLoggingPackets())
++            sPacketLog->LogPacket(pct, SERVER_TO_CLIENT, GetRemoteIpAddress(), GetRemotePort());
++        sLog.outWorldPacketDump(GetRemoteEndpoint().c_str(), pct.GetOpcode(), pct.GetOpcodeName(), pct, false);
++
++        ServerPktHeader header;
++        header.cmd = pct.GetOpcode();
++        EndianConvert(header.cmd);
++        header.size = static_cast<uint16>(pct.size() + 2);
++        EndianConvertReverse(header.size);
++        auto frame = std::make_shared<Frame>();
++        frame->background = background;
++        auto& bytes = frame->bytes;
++        bytes.resize(sizeof(header) + pct.size());
++        if (pct.size())
++            std::memcpy(bytes.data() + sizeof(header), pct.contents(), pct.size());
++        m_opcodeHistoryOut.push_front(uint32(pct.GetOpcode()));
++        if (m_opcodeHistoryOut.size() > 50)
++            m_opcodeHistoryOut.resize(30);
++        m_writes.push_back(frame);
++        m_pendingBytes += bytes.size();
++        m_backgroundWrites += background;
++        if (background)
++            m_serviceCredit = 0;
++        m_crypt.EncryptSend(reinterpret_cast<uint8*>(&header), sizeof(header));
++        std::memcpy(bytes.data(), header.data(), sizeof(header));
++        if (m_writes.size() == 1)
++            boost::asio::post(m_io, [self = shared_from_this()] { self->WriteFront(); });
++        return true;
+     }
+-    else
++    catch (...)
+     {
+-        std::shared_ptr<ServerPktHeader> sharedHeader = std::make_shared<ServerPktHeader>(header);
+-        auto self(shared_from_this());
+-        Write(sharedHeader->data(), sharedHeader->headerSize(), [self, sharedHeader](const boost::system::error_code& /*error*/, std::size_t /*written*/) {});
++        CloseLocked();
++        return false;
+     }
+ }
+ 
++void WorldSocket::WriteFront()
++{
++    std::lock_guard<std::mutex> guard(m_worldSocketMutex);
++    if (IsClosed())
++        return;
++    auto frame = m_writes.front();
++    try
++    {
++        boost::asio::async_write(GetAsioSocket(), boost::asio::buffer(frame->bytes),
++            boost::asio::bind_executor(m_io, [self = shared_from_this(), frame]
++            (const boost::system::error_code& ec, size_t written)
++            {
++                {
++                    std::lock_guard<std::mutex> lock(self->m_worldSocketMutex);
++                    if (self->IsClosed())
++                        return;
++                    if (ec || written != frame->bytes.size())
++                    {
++                        self->CloseLocked();
++                        return;
++                    }
++                    self->m_pendingBytes -= written;
++                    self->m_backgroundWrites -= frame->background;
++                    if (!frame->background && self->m_serviceCredit < 64)
++                        ++self->m_serviceCredit;
++                    self->m_writes.pop_front();
++                    if (self->m_writes.empty())
++                    {
++                        self->m_serviceCredit = 0;
++                        if (self->m_drainAuth)
++                            self->CloseLocked();
++                        return;
++                    }
++                }
++                self->WriteFront();
++            }));
++    }
++    catch (...) { CloseLocked(); }
++}
++
+ bool WorldSocket::OnOpen()
+ {
+     if (sConfig.GetBoolDefault("Network.TcpNodelay", true))
+@@ -209,6 +339,7 @@ bool WorldSocket::ProcessIncomingData()
+         if ((header->size < 4) || (header->size > 0x2800) || (header->cmd >= NUM_MSG_TYPES))
+         {
+             sLog.outError("WorldSocket::ProcessIncomingData: client sent malformed packet size = %u , cmd = %u", header->size, header->cmd);
++            self->Close();
+             return;
+         }
+ 
+@@ -251,6 +382,9 @@ bool WorldSocket::ProcessIncomingData()
+                     self->m_lastPacket[opcode] = now + std::chrono::milliseconds(WorldSocket::m_packetCooldowns[opcode]);
+             }
+ 
++            std::lock_guard<std::mutex> sessionGuard(self->m_sessionGate);
++            if (self->IsClosed())
++                return;
+             try
+             {
+                 switch (opcode)
+@@ -265,10 +399,14 @@ bool WorldSocket::ProcessIncomingData()
+ 
+                         if (!self->HandleAuthSession(*pct))
+                         {
+-                            self->Close();
+-                            return;
++                            // Preserve the final rejection response. No more
++                            // reads or producers are admitted on this path.
++                            std::lock_guard<std::mutex> lock(self->m_worldSocketMutex);
++                            self->m_drainAuth = true;
++                            if (self->m_writes.empty())
++                                self->CloseLocked();
+                         }
+-                        break;
++                        return; // resume only after the session is attached
+                     case CMSG_PING:
+                         if (!self->HandlePing(*pct))
+                         {
+@@ -284,10 +422,12 @@ bool WorldSocket::ProcessIncomingData()
+                         [[fallthrough]];
+                     default:
+                     {
+-                        self->m_opcodeHistoryInc.push_front(uint32(pct->GetOpcode()));
+-                        if (self->m_opcodeHistoryInc.size() > 50)
+-                            self->m_opcodeHistoryInc.resize(30);
+-
++                        {
++                            std::lock_guard<std::mutex> guard(self->m_worldSocketMutex);
++                            self->m_opcodeHistoryInc.push_front(uint32(pct->GetOpcode()));
++                            if (self->m_opcodeHistoryInc.size() > 50)
++                                self->m_opcodeHistoryInc.resize(30);
++                        }
+                         if (!self->m_session)
+                         {
+                             sLog.outError("WorldSocket::ProcessIncomingData: Client not authed opcode = %u", uint32(opcode));
+@@ -328,7 +468,7 @@ bool WorldSocket::ProcessIncomingData()
+ 
+ bool WorldSocket::HandleAuthSession(WorldPacket& recvPacket)
+ {
+-    // NOTE: ATM the socket is singlethread, have this in mind ...
++    // Authentication starts on the per-connection strand.
+     uint8 digest[20];
+     uint32 clientSeed;
+     uint32 ClientBuild;
+@@ -544,9 +684,10 @@ bool WorldSocket::HandleAuthSession(WorldPacket& recvPacket)
+     stmt.PExecute(id, address.c_str(), std::to_string(realmID).c_str());
+ 
+     m_sessionKey = K;             // kept for GetSessionKey()
+-    m_crypt.Init(&K);
+-
+-    m_session = sWorld.FindSession(id);
++    {
++        std::lock_guard<std::mutex> guard(m_worldSocketMutex);
++        m_crypt.Init(&K);
++    }
+ 
+     ClientPlatformType clientPlatform;
+     if (platform == "x86")
+@@ -559,89 +700,109 @@ bool WorldSocket::HandleAuthSession(WorldPacket& recvPacket)
+         return false;
+     }
+ 
+-    if (m_session)
++    // The session registry belongs to the world thread. Do not retain a
++    // borrowed session across the lookup or start reads on a rejected socket.
++    auto self = shared_from_this();
++    sWorld.GetMessager().AddMessage([=, this](World* world) mutable
+     {
+-        DEBUG_LOG("WorldSocket::HandleAuthSession reconnecting for account '%s' from %s", account.c_str(), address.c_str());
+-
+-        // defer operation to session thread context to avoid any race conditions
+-        auto self = shared_from_this();
+-        m_session->GetMessager().AddMessage([self, ClientBuild, clientOS, clientPlatform, account, address = address, K, id, recvPacket = recvPacket](WorldSession* session)
++        if (self->IsClosed())
++            return;
++        if (auto session = world->FindSession(id))
+         {
+-            // Session exist so player is reconnecting
+-            // check if we can request a new socket
+-            if (!session->RequestNewSocket(self.get()))
+-                return;
+-
+-            DEBUG_LOG("WorldSocket::HandleAuthSession reconnect loading data for account '%s' from %s", account.c_str(), address.c_str());
+-            session->SetGameBuild(ClientBuild);
+-            session->SetOS(clientOS);
+-            session->SetPlatform(clientPlatform);
+-
+-            std::unique_ptr<SessionAnticheatInterface> anticheat = sAnticheatLib->NewSession(session, K);
+-
+-            // when false, the client sent invalid addon data.  kick!
+-            WorldPacket addonPacket; // yes its copypasted atm cos of reconnect
+-            if (!anticheat->ReadAddonInfo(const_cast<WorldPacket*>(&recvPacket), addonPacket))
++            try
+             {
+-                sLog.outBasic("WorldSocket::HandleAuthSession: Account %s (id %u) IP %s sent bad addon info.  Kicking.",
+-                    account.c_str(), id, address.c_str());
+-                return;
+-            }
+-            else
++                auto anticheat = sAnticheatLib->NewSession(session, K);
++                WorldPacket addonPacket;
++                if (!anticheat->ReadAddonInfo(&recvPacket, addonPacket) || !session->RequestNewSocket(self.get(), locale))
++                {
++                    self->Close();
++                    return;
++                }
++                session->SetGameBuild(ClientBuild);
++                session->SetOS(clientOS);
++                session->SetPlatform(clientPlatform);
++                session->AssignAnticheat(std::move(anticheat));
+                 self->SendPacket(addonPacket);
+-
+-            DEBUG_LOG("WorldSocket::HandleAuthSession assigning anticheat for '%s' from %s", account.c_str(), address.c_str());
+-            session->AssignAnticheat(std::move(anticheat));
+-        });
+-    }
+-    else
+-    {
+-        uint32 otherRaf = 0;
+-        bool isRecruiter = false;
++            }
++            catch (...) { self->Close(); }
++            return;
++        }
++        // Keep new-session database work on the network executor.
++        boost::asio::post(m_io, [=, this]() mutable
+         {
+-            std::unique_ptr<QueryResult> result(LoginDatabase.PQuery("SELECT referrer, referred FROM account_raf WHERE referrer=%u OR referred=%u", id, id));
+-            if (result)
++            if (self->IsClosed())
++                return;
++            try
+             {
+-                Field* fields = result->Fetch();
+-                uint32 recruiter = fields[0].GetUInt32();
+-                if (id == recruiter)
++                uint32 otherRaf = 0;
++                bool isRecruiter = false;
+                 {
+-                    isRecruiter = true;
+-                    otherRaf = fields[1].GetUInt32();
++                    std::unique_ptr<QueryResult> result(LoginDatabase.PQuery("SELECT referrer, referred FROM account_raf WHERE referrer=%u OR referred=%u", id, id));
++                    if (result)
++                    {
++                        Field* fields = result->Fetch();
++                        uint32 recruiter = fields[0].GetUInt32();
++                        if (id == recruiter)
++                        {
++                            isRecruiter = true;
++                            otherRaf = fields[1].GetUInt32();
++                        }
++                        else
++                            otherRaf = recruiter;
++                    }
+                 }
+-                else
+-                    otherRaf = recruiter;
+-            }
+-        }
+-
+-        // new session
+-        if (!(m_session = new WorldSession(id, this, AccountTypes(security), expansion, mutetime, locale, account, accountFlags, otherRaf, isRecruiter)))
+-            return false;
+ 
+-        m_session->LoadGlobalAccountData();
+-        m_session->LoadTutorialsData();
+-        m_session->SetGameBuild(ClientBuild);
+-        m_session->SetOS(clientOS);
+-        m_session->SetPlatform(clientPlatform);
+-        m_session->InitializeAnticheat(K);
++                // new session
++                auto pending = std::make_unique<WorldSession>(id, this, AccountTypes(security), expansion, mutetime, locale, account, accountFlags, otherRaf, isRecruiter);
+ 
+-        // when false, the client sent invalid addon data.  kick!
+-        WorldPacket addonPacket;
+-        if (!m_session->GetAnticheat()->ReadAddonInfo(&recvPacket, addonPacket))
+-        {
+-            sLog.outBasic("WorldSocket::HandleAuthSession: Account %s (id %u) IP %s sent bad addon info.  Kicking.",
+-                account.c_str(), id, address.c_str());
+-            return false;
+-        }
+-        else
+-            SendPacket(addonPacket);
++                pending->LoadGlobalAccountData();
++                pending->LoadTutorialsData();
++                pending->SetGameBuild(ClientBuild);
++                pending->SetOS(clientOS);
++                pending->SetPlatform(clientPlatform);
++                pending->InitializeAnticheat(K);
+ 
+-        sWorld.AddSession(m_session);
+-    }
++                // when false, the client sent invalid addon data.  kick!
++                WorldPacket addonPacket;
++                if (!pending->GetAnticheat()->ReadAddonInfo(&recvPacket, addonPacket))
++                {
++                    sLog.outBasic("WorldSocket::HandleAuthSession: Account %s (id %u) IP %s sent bad addon info.  Kicking.",
++                        account.c_str(), id, address.c_str());
++                    Close();
++                    return;
++                }
++                else
++                    SendPacket(addonPacket);
+ 
++                if (IsClosed())
++                    return;
++                m_session = pending.get();
++                sWorld.AddSession(m_session);
++                pending.release();
++                ProcessIncomingData();
++            }
++            catch (...) { self->Close(); }
++        });
++    });
+     return true;
+ }
+ 
++void WorldSocket::ResumeSession(WorldSession* session)
++{
++    std::lock_guard<std::mutex> lock(m_sessionGate);
++    if (IsClosed())
++        return;
++    m_session = session;
++    boost::asio::post(m_io, [self = shared_from_this()]
++    {
++        if (!self->IsClosed())
++        {
++            try { self->ProcessIncomingData(); }
++            catch (...) { self->Close(); }
++        }
++    });
++}
++
+ bool WorldSocket::HandlePing(WorldPacket& recvPacket)
+ {
+     uint32 ping;
+diff --git a/game/Server/WorldSocket.h b/game/Server/WorldSocket.h
+index 8066c9a..fe700d0 100644
+--- a/game/Server/WorldSocket.h
++++ b/game/Server/WorldSocket.h
+@@ -33,6 +33,8 @@
+ #include <chrono>
+ #include <functional>
+ #include <deque>
++#include <vector>
++#include <atomic>
+ 
+ class WorldPacket;
+ class WorldSession;
+@@ -119,19 +121,42 @@ class WorldSocket : public MaNGOS::AsyncSocket<WorldSocket>
+         bool HandlePing(WorldPacket& recvPacket);
+ 
+         std::mutex m_worldSocketMutex;
++        // m_sessionGate precedes the transmit mutex. Never wait for a strand.
++        std::mutex m_sessionGate;
++        boost::asio::strand<boost::asio::io_context::executor_type> m_io;
++        std::atomic<bool> m_closing{false};
++        struct Frame { std::vector<char> bytes; bool background; };
++        std::deque<std::shared_ptr<Frame>> m_writes;
++        size_t m_backgroundWrites = 0, m_pendingBytes = 0;
++        unsigned m_serviceCredit = 0;
++        bool m_drainAuth = false;
++        void WriteFront();
++        void CloseLocked();
++        void Shutdown();
++        bool QueuePacket(const WorldPacket& packet, bool background);
++        void Read(char* data, size_t size, std::function<void(const boost::system::error_code&, size_t)> handler);
++        using AsyncSocket::Write;
++        using AsyncSocket::ReadUntil;
++        using AsyncSocket::ReadSkip;
+ 
+         std::deque<uint32> m_opcodeHistoryOut;
+         std::deque<uint32> m_opcodeHistoryInc;
+ 
+-        bool m_loggingPackets;
++        std::atomic<bool> m_loggingPackets;
+ 
+     public:
+         WorldSocket(boost::asio::io_context& context);
+ 
+         // send a packet \o/
+         void SendPacket(const WorldPacket& pct);
+-
+-        void FinalizeSession() { m_session = nullptr; }
++        bool TryBackgroundPacket(const WorldPacket& packet) { return QueuePacket(packet, true); }
++
++        void FinalizeSession() { std::lock_guard<std::mutex> lock(m_sessionGate); m_session = nullptr; }
++        void ResumeSession(WorldSession* session);
++        bool Start();
++        void Close();
++        bool IsClosed() const { return m_closing.load(); }
++        bool Deletable() const override { return IsClosed(); }
+ 
+         bool OnOpen() override;
+ 
+diff --git a/game/World/World.cpp b/game/World/World.cpp
+index fb1fd45..031eb3f 100644
+--- a/game/World/World.cpp
++++ b/game/World/World.cpp
+@@ -223,6 +223,8 @@ World::AddSession_(WorldSession* s)
+     if (FindSession(s->GetAccountId()))
+     {
+         sLog.outError("Trying to add an already existing session");
++        if (FindSession(s->GetAccountId()) != s)
++            delete s; // two fresh connections raced before registry insertion
+         return;
+     }
+ 
