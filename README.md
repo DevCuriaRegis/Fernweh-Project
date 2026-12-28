@@ -19,7 +19,7 @@
 ## Engineering previews
 
 - [Achiever IF6-R2 integration notes](docs/achiever-if6-r2-preview.md) — downstream AddOn and server patch changes, compatibility, and installation prerequisites; downloads pending.
-- [Website v0.4.0-rc.1 candidate notes](https://github.com/DevCuriaRegis/Fernweh-Website/blob/main/docs/v0.4.0-rc.1-preview.md) — installation outline and Foundry acceptance plan; downloads pending.
+- [Website v0.4.0-rc.1 — The Renaissance](https://github.com/DevCuriaRegis/Fernweh-Website/releases/tag/v0.4.0-rc.1) — downloadable experimental prerelease with installation guides; independent Foundry acceptance pending. See the [candidate notes](https://github.com/DevCuriaRegis/Fernweh-Website/blob/main/docs/v0.4.0-rc.1-preview.md).
 
 ## Why Fernweh exists
 
@@ -29,7 +29,7 @@ Fernweh Realms is one family’s implementation. This repository gathers the doc
 
 ## What you can download today
 
-**Fernweh Website v0.3.0** includes the Living Armory, realm status, Guardian Gate, account management and optional email verification. Bring your own compatible realm. A combined server, website and voice package is a future goal.
+**Fernweh Website v0.3.0** includes the Living Armory, realm status, Guardian Gate, account management and optional email verification. Bring your own compatible realm. An experimental [v0.4.0-rc.1 distribution](https://github.com/DevCuriaRegis/Fernweh-Website/releases/tag/v0.4.0-rc.1) is also available for laboratory evaluation; v0.3.0 remains stable. A combined server, website and voice package is a future goal.
 
 [Project commitments](docs/mission.md) · [Upstream projects and licenses](THIRD_PARTY_NOTICES.md) · [Security](SECURITY.md)
 
