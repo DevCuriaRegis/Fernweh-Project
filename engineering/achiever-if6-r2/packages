@@ -1,0 +1,3 @@
+build-essential gcc-13 g++-13 binutils cmake make git patch libboost-all-dev libicu-dev
+libmariadb-dev libmariadb-dev-compat libssl-dev zlib1g-dev libbz2-dev libreadline-dev
+mariadb-server mariadb-client libmariadb3 openssl python3 systemd coreutils util-linux tar gzip iproute2 ca-certificates ufw

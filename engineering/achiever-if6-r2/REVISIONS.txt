@@ -1,0 +1,11 @@
+core 91bab52341719d77361a073c6e04b2dcee46f9f6 cmangos/mangos-tbc.git
+tbc-db 02b0ab51c7c30644a3f46b9633e45832d8855192 cmangos/tbc-db.git
+zlib da607da739fa6047df13e66a2af6b8bec7c2a498 madler/zlib.git
+cmangos-modules f917cf5338d4eae191cb45fa6928db6941154670 flekz-games/cmangos-modules.git
+core/src/modules/PlayerBots 46f575ef8ccfdc9c88677880d6fb60e5b7bd1d65 cmangos/playerbots.git
+core/src/modules/achievements 70efae53ed1766b6d29153cf3706c57b7d068fef flekz-games/cmangos-achievements.git
+core/src/modules/dualspec b211cbab0ee6767a065e0817507aaaa045550651 flekz-games/cmangos-dualspec.git
+core/src/modules/barber 5f214bebabfd147a150133986756b57540d5de0e celguar/cmangos-barber.git
+core/src/modules/transmog 0abf98b38e80724b5a2847b029ccf72e09d98ef2 flekz-games/cmangos-transmog.git
+core/src/modules/trainingdummies d00323521680b76eebbe03d9c498c84ec85e7bbf flekz-games/cmangos-trainingdummies.git
+Achiever e59ed06c2542786279ef65fa5dea9f05f0a5fe82 celguar/Achiever.git

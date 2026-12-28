@@ -1,6 +1,6 @@
 # Fernweh Achiever integration — IF6-R2 engineering preview
 
-**Status: partial server-patch preview.** [Download the two individually published GPL-covered server patches](../engineering/achiever-if6-r2/README.md). The complete experimental integration kit and client delta remain private pending further clearance. This is not a complete downloadable release or a production-approved installer.
+**Status: partial server-patch preview.** [Download the two individually published GPL-covered server patches](../engineering/achiever-if6-r2/README.md). The complete experimental integration kit and client delta remain private pending further clearance. [Installation and database documentation, dependency pins and reference tooling](../engineering/achiever-if6-r2/INSTALLATION.md) are now available. [Upstream client permission request #8](https://github.com/celguar/Achiever/issues/8) is open; [remaining release gates](../engineering/achiever-if6-r2/RELEASE-GATES.md) are tracked separately. This is not a complete downloadable release or a production-approved installer.
 
 ## Compatibility and upstream credit
 
