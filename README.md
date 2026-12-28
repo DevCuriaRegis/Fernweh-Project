@@ -16,6 +16,11 @@
 | Understand what ships together | [Read the component guide](docs/components.md) |
 | Help another operator | [Report an installation result](CONTRIBUTING.md) |
 
+## Engineering previews
+
+- [Achiever IF6-R2 integration notes](docs/achiever-if6-r2-preview.md) — downstream AddOn and server patch changes, compatibility, and installation prerequisites; downloads pending.
+- [Website v0.4.0-rc.1 candidate notes](https://github.com/DevCuriaRegis/Fernweh-Website/blob/main/docs/v0.4.0-rc.1-preview.md) — installation outline and Foundry acceptance plan; downloads pending.
+
 ## Why Fernweh exists
 
 Some of us remember the names of our guildmates better than the loot. We remember the friend who played the opposite faction, the weekly runs through Karazhan, and the boss we never did get down. We want other groups to have the tools to build a place like that, with their own name, rules and history.
