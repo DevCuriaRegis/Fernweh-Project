@@ -1,5 +1,7 @@
 # Achiever IF6-R2 — server patch preview
 
+**Looking to install on a fresh CMaNGOS server?** Read [COMMUNITY-INSTALL-STATUS.md](COMMUNITY-INSTALL-STATUS.md) first. The required Patch 00 and client delta have **not** been published. Celguar personally supported a downstream-only delta in [issue #8](https://github.com/celguar/Achiever/issues/8), but this did not clear the separate integration-framework licensing review.
+
 **Partial engineering publication, 2026-12-28. Not a complete installer or a runtime-approved release.** These are two byte-exact patches extracted from the privately preserved experimental RC1. The integration prerequisite (Patch 00), client delta and media are not included. Pinned dependency metadata, database tooling, build-script reference files, prerequisites and rollback instructions are now public. This is still an incomplete installation kit.
 
 ## Pinned inputs
