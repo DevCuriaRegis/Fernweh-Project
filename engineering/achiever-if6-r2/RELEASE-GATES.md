@@ -1,5 +1,7 @@
 # Release gates — 2026-12-28
 
+**Update 2026-12-30:** Celguar [replied in issue #8](https://github.com/celguar/Achiever/issues/8#issuecomment-8164849325) on 2026-12-28 and personally supported publishing an operator-applied downstream client patch/delta. He does not hold exclusive rights to the inherited addon, so contributor rights and delta contents still require review. The module-framework provenance and combined-license issues for Patch 00 remain open. See [the current community installation status](COMMUNITY-INSTALL-STATUS.md).
+
 Curia Regis has authorized licensing of its original downstream contributions. That authorization does not extend to inherited third-party work. This is a public engineering preview, not a complete release.
 
 | Component | Status |
