@@ -1,5 +1,7 @@
 # Fernweh Achiever integration — IF6-R2 engineering preview
 
+The public repository still lacks Patch 00 and the client delta. [Community installation status and exact remaining gates](../engineering/achiever-if6-r2/COMMUNITY-INSTALL-STATUS.md) describes what a clean CMaNGOS server can and cannot install today. Celguar replied positively to [upstream issue #8](https://github.com/celguar/Achiever/issues/8) on 2026-12-28, recommending an operator-supplied pinned baseline plus a downstream patch/delta, while explicitly not granting rights on behalf of other contributors or transferring repository access.
+
 **Status: partial server-patch preview.** [Download the two individually published GPL-covered server patches](../engineering/achiever-if6-r2/README.md). The complete experimental integration kit and client delta remain private pending further clearance. [Installation and database documentation, dependency pins and reference tooling](../engineering/achiever-if6-r2/INSTALLATION.md) are now available. [Upstream client permission request #8](https://github.com/celguar/Achiever/issues/8) is open; [remaining release gates](../engineering/achiever-if6-r2/RELEASE-GATES.md) are tracked separately. This is not a complete downloadable release or a production-approved installer.
 
 ## Compatibility and upstream credit
